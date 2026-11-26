@@ -1,0 +1,69 @@
+{
+  "name": "dsh-tool-content-bridge",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Selective tool-call to content streaming bridge for DeepSeek Harness (DSH): unpacks whitelisted reasoning/response transport tools in real time over OpenAI & Gemini SSE streams while preserving real workbench tools (write_file, edit_file, bash, etc.) 100% intact.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "plugin",
+    "tool-bridge",
+    "sse-streaming",
+    "openai",
+    "gemini",
+    "reasoning-bridge",
+    "anti-truncation"
+  ],
+  "author": "ZiyuanLingo Studio <founder@ziyuanlingo.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/ziyuanlingo/dsh-tool-content-bridge#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ziyuanlingo/dsh-tool-content-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ziyuanlingo/dsh-tool-content-bridge/issues"
+  },
+  "main": "./index.mjs",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.mjs",
+    "./lib/stream-unpacker": "./lib/stream-unpacker.mjs",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "icon.svg",
+    "index.mjs",
+    "lib",
+    "client.js",
+    "cordis.patch.yml",
+    "web",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check index.mjs && node --check lib/stream-unpacker.mjs && node --check client.js && node --check web/app.js && node --check test/bridge.test.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.1.0-0 <1.0.0"
+  }
+}

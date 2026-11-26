@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🛡️ DSH 选择性工具调用桥接工作台 (Tool-to-Content Bridge)</title>
+  <link rel="stylesheet" href="/tool-content-bridge/app.css" />
+</head>
+<body>
+  <div class="page-shell">
+    <!-- 顶部品牌与状态总览栏 -->
+    <header class="topbar">
+      <div class="brand-wrap">
+        <div class="brand-title-row">
+          <span class="brand-title">🛡️ DSH 选择性工具调用桥接工作台</span>
+          <span id="modeBadge" class="badge badge-accent">✨ 智能感知模式 (smart)</span>
+          <span class="badge badge-muted">v1.0.0 · OpenAI &amp; Gemini 双协议流式</span>
+        </div>
+        <p class="brand-desc">
+          在严苛外审反代渠道（如 PG 网关）下，将白名单桥接工具（<code>present_thought</code> / <code>present_response</code> / <code>output_story</code>）实时流式拆包还原为普通对话正文，同时 <strong>100% 原样保留</strong> <code>write_file</code>、<code>edit_file</code>、<code>read_file</code>、<code>bash</code> 等真实工作台业务工具。
+        </p>
+      </div>
+      <div class="topbar-actions">
+        <button id="btnRefresh" class="btn btn-ghost" type="button">🔄 刷新状态</button>
+        <button id="btnResetConfig" class="btn btn-ghost" type="button">↺ 恢复默认</button>
+        <button id="btnSaveConfig" class="btn btn-primary" type="button">💾 保存配置</button>
+      </div>
+    </header>
+
+    <div id="toastBar" class="toast hidden"></div>
+
+    <!-- 实时统计卡片行 -->
+    <section class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">累计扫描 LLM 请求</div>
+        <div id="statInspected" class="stat-value">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">无损合并注入 Schema</div>
+        <div id="statInjected" class="stat-value stat-primary">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">成功拆包桥接调用数</div>
+        <div id="statBridged" class="stat-value stat-accent">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">原样放行真实业务工具</div>
+        <div id="statPreserved" class="stat-value stat-success">0</div>
+      </div>
+    </section>
+
+    <div class="main-grid">
+      <!-- 左侧配置列 -->
+      <div class="col-stack">
+        <!-- 模块一：智能作用域与思维链呈现配置 -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h2>⚙️ 一、智能激活作用域与思维链呈现配置</h2>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">激活作用域模式（自动持久化至 <code>config.json</code>）</label>
+            <div class="mode-cards" id="modeCards">
+              <label class="mode-option">
+                <input type="radio" name="bridgeMode" value="smart" checked />
+                <div class="mode-option-body">
+                  <div class="mode-option-title">✨ 智能感知 (<code>smart</code> · 推荐)</div>
+                  <div class="mode-option-desc">当请求携带 <code>&lt;!-- DSH_TOOL_BRIDGE:ON --&gt;</code> 预设标记或命中下方严苛渠道 URL 时注入工具；对一切响应中的白名单工具兜底拆包。</div>
+                </div>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="bridgeMode" value="always" />
+                <div class="mode-option-body">
+                  <div class="mode-option-title">🌐 全局常驻注入 (<code>always</code>)</div>
+                  <div class="mode-option-desc">对所有外部 LLM 请求非破坏性追加桥接工具 Schema，并实时拆包还原响应。</div>
+                </div>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="bridgeMode" value="unpack_only" />
+                <div class="mode-option-body">
+                  <div class="mode-option-title">📦 仅响应侧被动拆包 (<code>unpack_only</code>)</div>
+                  <div class="mode-option-desc">不主动向请求注入工具（适合自带工具定义的预设），只要响应出现白名单工具即实时拆包为正文。</div>
+                </div>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="bridgeMode" value="off" />
+                <div class="mode-option-body">
+                  <div class="mode-option-title">⏸️ 完全旁路关闭 (<code>off</code>)</div>
+                  <div class="mode-option-desc">暂停所有请求检查与响应拆包，100% 原始透传。</div>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="form-group">
+              <label class="form-label" for="selThoughtStyle">思维链 (<code>thought</code>) 桥接呈现样式</label>
+              <select id="selThoughtStyle" class="select">
+                <option value="thinking_tag">🏷️ &lt;thinking&gt; 结构化思维折叠标签（推荐）</option>
+                <option value="details">📂 &lt;details&gt; HTML 原生折叠块</option>
+                <option value="reasoning_content">🧠 注入原生 reasoning_content / thought 字段</option>
+                <option value="custom_tag">✨ 自定义 XML 思维链标签包裹</option>
+                <option value="plain">📄 纯文本段落直出</option>
+              </select>
+            </div>
+            <div class="form-group" id="customTagWrap">
+              <label class="form-label" for="inpCustomTag">自定义思维链 XML 标签名</label>
+              <input id="inpCustomTag" class="input" type="text" placeholder="例如 thinking 或 thought_draft" value="thinking" />
+            </div>
+          </div>
+
+          <div class="preview-strip" id="thoughtStylePreview"></div>
+
+          <div class="form-group">
+            <label class="checkbox-line">
+              <input id="chkStripMarker" type="checkbox" checked />
+              <span>转发给上游前自动无痕擦除系统提示词中的 <code>&lt;!-- DSH_TOOL_BRIDGE:ON --&gt;</code> 激活注释</span>
+            </label>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">严苛外审渠道 URL 自动匹配关键词（<code>smart</code> 模式下命中即自动激活合并注入）</label>
+            <div id="urlTagList" class="chip-list"></div>
+            <div class="inline-add">
+              <input id="inpNewUrlPattern" class="input" type="text" placeholder="输入 URL 子串（如 :18802、/pg/）或 /正则/i 后点击添加" />
+              <button id="btnAddUrlPattern" class="btn btn-secondary" type="button">➕ 添加规则</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 模块二：选择性桥接工具白名单管理 -->
+        <section class="panel-card">
+          <div class="card-head">
+            <h2>🧰 二、选择性桥接工具白名单管理</h2>
+            <span class="badge badge-success">非白名单工具 100% 原样保留</span>
+          </div>
+          <p class="card-sub">
+            勾选「响应拆包」表示响应中遇到该工具时实时转为正文；勾选「注入 Schema」表示激活时非破坏性追加进请求 <code>tools</code> 数组（保留 <code>write_file</code> 等原有工具）。
+          </p>
+
+          <div id="bridgeToolList" class="tool-list"></div>
+
+          <div class="add-tool-box">
+            <div class="form-label">新增自定义白名单桥接工具</div>
+            <div class="add-tool-grid">
+              <input id="inpNewToolName" class="input" type="text" placeholder="工具名，如 safe_reply" />
+              <select id="selNewToolKind" class="select">
+                <option value="thought_and_content">思维链 + 正文 (thought + content/text)</option>
+                <option value="thought_only">仅思维链 (thought/thinking)</option>
+              </select>
+              <label class="checkbox-line compact">
+                <input id="chkNewToolInject" type="checkbox" checked />
+                <span>同时注入 Schema</span>
+              </label>
+              <button id="btnAddTool" class="btn btn-secondary" type="button">➕ 添加工具</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 右侧：实时流式桥接演练台 + 最近观测日志 -->
+      <div class="col-stack">
+        <section class="panel-card sandbox-card">
+          <div class="card-head">
+            <h2>🧪 三、实时流式桥接演练台（Live Stream Sandbox）</h2>
+            <span id="simStatusBadge" class="badge badge-accent">待命就绪</span>
+          </div>
+          <p class="card-sub">
+            点击下方预设场景，直接通过插件真实的 <code>fetch</code> 拦截与 SSE 双分片流式解码状态机进行端到端自测验证 ✨
+          </p>
+
+          <div class="sim-preset-bar">
+            <button class="btn btn-sim" data-preset="pure_bridge" type="button">🌸 场景 A：纯思维链+正文桥接</button>
+            <button class="btn btn-sim" data-preset="real_tool_only" type="button">🛠️ 场景 B：普通 write_file 不桥接</button>
+            <button class="btn btn-sim active" data-preset="mixed_same_turn" type="button">⚡ 场景 C：同轮混合 (present_thought + write_file)</button>
+            <button class="btn btn-sim" data-preset="gemini_native_merge" type="button">💎 场景 D：Gemini 原生合并 &amp; 签名迁移</button>
+          </div>
+
+          <div id="simAssertions" class="assertion-strip"></div>
+
+          <div class="sim-result-grid">
+            <div class="sim-pane">
+              <div class="sim-pane-head">
+                <span>📥 拆包还原后的下游普通正文 (<code>content</code>)</span>
+                <span id="simFinishBadge" class="badge badge-muted">finish_reason: -</span>
+              </div>
+              <pre id="simContentOut" class="code-view">点击上方任意场景运行实时 SSE 流式拆包演练...</pre>
+              <div id="simReasoningWrap" class="hidden">
+                <div class="sim-subhead">🧠 原生 <code>reasoning_content / thought</code> 通道输出</div>
+                <pre id="simReasoningOut" class="code-view compact"></pre>
+              </div>
+            </div>
+
+            <div class="sim-pane">
+              <div class="sim-pane-head">
+                <span>🔧 无损保留给 Agent 执行的真实工具 (<code>tool_calls</code>)</span>
+                <span id="simToolCountBadge" class="badge badge-muted">0 个保留工具</span>
+              </div>
+              <pre id="simToolsOut" class="code-view">[]</pre>
+            </div>
+          </div>
+
+          <details class="raw-sse-details">
+            <summary>🔍 展开查看请求侧合并后 <code>tools</code> 列表与下游逐帧 SSE 明细</summary>
+            <pre id="simRawEventsOut" class="code-view compact"></pre>
+          </details>
+        </section>
+
+        <section class="panel-card">
+          <div class="card-head">
+            <h2>📜 四、最近桥接审计流（零正文隐私记录）</h2>
+            <button id="btnClearStats" class="btn btn-ghost btn-sm" type="button">🧹 清空计数与日志</button>
+          </div>
+          <div id="recentEventsBox" class="events-box">
+            <div class="empty-hint">暂无近期拦截记录，发起对话或运行演练后将实时显示桥接统计。</div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+  <script src="/tool-content-bridge/app.js"></script>
+</body>
+</html>
