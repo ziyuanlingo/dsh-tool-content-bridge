@@ -1,102 +1,114 @@
 # 🛡️ dsh-tool-content-bridge
 
-**Selective Tool-Call to Content Streaming Bridge for DeepSeek Harness (DSH)**  
-面向 DeepSeek Harness (DSH / Cordis) 的**选择性工具调用流式桥接与防外审截断插件** —— 支持 OpenAI Chat Completions 与 Gemini Native 双协议 SSE 实时增量解码，在精准将白名单思考/回复桥接工具还原为对话正文的同时，**100% 无损放行** `write_file`、`edit_file`、`read_file`、`bash`、`pwsh` 等真实工作台业务工具。
+**PG-Isolated Selective Tool-Call Bridge, Anti-124s SSE Keepalive & Daily Quota Ledger for DeepSeek Harness (DSH)**  
+面向 DeepSeek Harness (DSH / Cordis) 的 **PG 专属物理隔离 · 抗 124 秒超时流式保活 · 选择性工具拆包与每日配额管家插件 (`v1.1.0`)** —— 对普通 Vertex / 本地 / 官方渠道 **100% 第一行物理直通零干扰**，在 PG 云反代网关下通过强制上游 `stream: true` 彻底破除 Cloudflare 124 秒超时，精准将白名单思考/回复工具还原为对话正文并 **100% 无损保留** `write_file`、`edit_file`、`bash` 等真实业务工具，内置单账号每日条数/Token 配额监控与免重启秒级热换号。
 
+[![Version](https://img.shields.io/badge/Version-v1.1.0-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-tool-content-bridge/releases/tag/v1.1.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933.svg)](https://nodejs.org/)
-[![Protocol](https://img.shields.io/badge/Protocol-OpenAI%20%26%20Gemini%20SSE-ec6aa0.svg)](#核心特性)
+[![Tests](https://img.shields.io/badge/Tests-9%2F9%20Passing-2fb37d.svg)](#语法检查与单元测试)
 
 ---
 
-## 📖 背景与解决痛点
+## 🌟 `v1.1.0` 四大核心升级亮点
 
-在实际接入多样化上游网关与模型渠道时，Agent 工作台常面临两大核心痛点：
+### 1. 🛡️ 严格的「PG 专属物理隔离（默认 `pg_only` 模式）」—— 普通渠道 0 干扰
+- 默认启用 `mode: "pg_only"`：仅当外发请求命中内置虚拟网关 `pg-cloud.dsh.internal`、外部密钥文件配置的云反代域名、或显式配置的 PG 端口规则（如 `:18802`、`pg-bridge`、`/pg/`）时才进入本插件逻辑。
+- 对 `vertex-direct.dsh.internal`、本地 CLIProxy（`:8317` / `:4781`）、`*.googleapis.com`、`api.deepseek.com`、`api.openai.com` 等一切非 PG 普通渠道，在拦截器**第一行读取请求体之前直接原样 `Reflect.apply(baseFetch)` 物理直通**（哪怕请求携带 `<!-- DSH_TOOL_BRIDGE:ON -->` 也不触碰半个字节、不包装响应流），100% 保护普通 Vertex 原生流式抗截断管线。
 
-1. **严苛反代渠道的后置外审截断问题（如 PG 反代网关）**：  
-   部分严苛外审反代网关会对普通文本流（`delta.content` / `parts[].text`）执行流末尾全量扫描，一旦误判便在流收尾阶段直接截断甚至清空已输出的正文；而序列化在结构化工具参数（`tool_calls[].function.arguments` / `functionCall.args`）中的 JSON 字符串则不经过普通文本后置清空管线。
-2. **无原生思考模型 / 屏蔽原生思考通道下的结构化思维链呈现需求**：  
-   当模型未开启原生 `reasoning_content` / `thought` 通道，或预设需要在行动前按需呈交分步规划时，若让模型直接将思考写在普通正文容易与工具调用冲突，而若将**所有**工具一刀切转成文本，又会彻底破坏工作台 Agent 正常调用 `write_file`、`edit_file`、`bash` 等真实业务工具的能力。
+### 2. ⚡ 彻底攻克云反代 124 秒超时魔咒（强制上游 `stream: true` SSE 保活 + 整包拆包聚合）
+- **云反代 124s 超时与整包工具调用原理**：套在 Cloudflare 后方的 PG 云反代网关若以非流式 `stream: false` 调用，模型深度思考或生成大型工具参数超过 ~100–124 秒无字节返回即会被网关 `524` 掐断；且 PG 工具调用不支持流式参数分片，而是在单个工具生成完毕后**整包一次性推送 `arguments` JSON 字符串**（在 `假流式-*` 变体下则每隔 `1000ms` 发送空 `delta: {}` 心跳帧维持连接）。
+- **双端透明破局**：
+  - 凡发往 PG 网关的对话请求，插件转发给上游时默认**一律强制升级为 `stream: true`** 并附带 `stream_options: { include_usage: true }`，优雅兼容 `: keep-alive` 注释行与每秒空 `delta: {}` 心跳帧，长思考超 124 秒亦稳如磐石；
+  - 针对 PG 在吐完工具后返回 `finish_reason: "stop"` 的特性，只要本轮保留了真实业务工具（如 `write_file`），自动将结束原因归一化修正为 `"tool_calls"`；
+  - 若下游调用方原本请求的是 **`stream: false`**（如后台结构化填表、批处理任务），插件在内部通过保活 SSE 流收完并完成选择性桥接拆包后，由 `aggregateOpenAISseResponseToCompletion` **自动聚合封装回标准的非流式 `application/json` `chat.completion` 返回**！
 
-`dsh-tool-content-bridge` 通过**白名单选择性桥接（Selective Tool-to-Content Unpacking）+ 同轮混合调用分流重排**完美解决了这一矛盾。
+### 3. 📊 单账号每日配额仪表盘（`4c: 150` · `4a: 150` · `Token: 2000万`）与双端提醒
+- 按 `本地日期 + SHA-256(API Key) 12位不可逆短指纹` 在 `quota-ledger.json` 中独立统计每个账号的每日消耗（**绝不明文记录 API Key**）：
+  - `c4Count`（自动归类标准 / `假流式-` / `抗截断-` 等全部 `carbon` / `4c` 变体，默认上限 `150` 条/天）
+  - `a4Count`（自动归类全部 `argon` / `4a` 变体，默认上限 `150` 条/天）
+  - `totalTokens`（针对上游逐帧返回累计 `usage` 的特性采用最新帧覆盖而非累加，默认上限 `20,000,000` Tokens/天）
+- **任一指标达标即熔断提醒**：当 `4c >= 150`、`4a >= 150`、`totalTokens >= 20,000,000` 或上游返回 `429/403` 配额耗尽错误时，Web 面板顶部自动弹出红金预警横幅，并在 DSH 对话气泡内直接合成清晰的换号指引（接近上限 `>= 90%` 时自动在纯文本回复末尾附一行温和余量提醒）。
 
----
-
-## ✨ 核心特性
-
-- **🎯 白名单选择性桥接 vs 真实业务工具零干扰放行**
-  - 内置白名单工具：`present_thought`（仅思维链）、`present_response`（思维链 + 正文）、`output_story` 与 `izumi_content`（兼容主流酒馆/前端流式桥接预设字段 `thought`/`thinking` + `content`/`text`/`story`），支持在可视化面板自由增删自定义桥接工具。
-  - **严格非白名单保护**：`write_file`、`edit_file`、`read_file`、`bash`、`pwsh`、MCP 工具等一切真实业务工具 **100% 原样透传、零正文污染**。
-
-- **⚡ 同轮混合调用精准分流与连续下标重排（`present_thought + write_file`）**
-  - 当模型在同一轮同时发出 `present_thought`（规划推演）与 `write_file`（实际落盘）时：
-    - `present_thought` 的 JSON 参数被实时流式拆包进对话正文（如包裹为 `<thinking>...</thinking>` 折叠块或原生 `reasoning_content`），并从 `tool_calls` 中无痕剥离；
-    - 剩余的 `write_file` 自动重排为连续下标 `index: 0`，且保留 `finish_reason: "tool_calls"`，确保下游 Agent 循环无缝继续执行工具！
-  - 纯桥接调用（同轮无真实业务工具）在拆包完成后自动移除空 `tool_calls` / `functionCall`，并将 `finish_reason` 平滑修正为 `"stop"`（Gemini 修正为 `"STOP"`）。
-
-- **🌊 OpenAI + Gemini 双协议 SSE 零缓冲流式增量 JSON 解码**
-  - 内置字符级 JSON 状态机 `StreamingBridgeJsonUnpacker`，无需等待整段 `arguments` 生成完毕即可逐帧向下游吐出流式字符。
-  - 完整处理跨 SSE 分片的转义序列（`\n`、`\"`、`\\`、`\t`、`\uXXXX` 以及 UTF-16 Emoji 代理对 `\ud83d\ude80`），并在流意外截断时自动闭合未关闭的 XML 思维链标签。
-  - 原生兼容 Gemini `candidates[].content.parts[].functionCall`（整块 `args` 与 Vertex 流式 `partialArgs` `$.thought` / `$.content`），并在同轮混合调用剥离前置桥接调用时自动将 `thoughtSignature` 迁移至后续真实业务工具，防止签名校验断链。
-
-- **🧭 智能预设锚点 `<!-- DSH_TOOL_BRIDGE:ON -->` 与渠道 URL 匹配**
-  - 支持四种作用域模式：`smart`（默认推荐）、`always`、`unpack_only`、`off`。
-  - 在 `smart` 模式下，当检测到系统提示词或消息中带有 `<!-- DSH_TOOL_BRIDGE:ON -->` 锚点（转发上游前自动无痕擦除，零污染上下文），或请求目标 URL 命中严苛渠道规则（默认含 `pg-bridge`、`aistudio`、`/pg/`、`:18802`、`:8318`，支持子串与 `/regex/flags` 正则）时，**非破坏性**地将桥接工具 Schema 追加合并进现有 `payload.tools` / `functionDeclarations`。
-  - 支持切换 5 种思维链呈现样式：`<thinking>` 标签、自定义 XML 标签（如 `<thought_draft>` 等任意合法标签名）、HTML `<details>` 折叠块、原生 `reasoning_content` / `thought` 通道、纯文本直出。
-
-- **🧪 可视化管理工作台与实时流式演练台（Live Stream Sandbox）**
-  - 同时挂载 DSH 左侧导航栏「工具桥接防审台」与会话顶部标签页「🛡️ 工具桥接台」。
-  - 内置四大经典场景（纯桥接、普通 `write_file` 不桥接、同轮混合调用、Gemini 原生合并与签名迁移）一键实时流式演练，直观检视拆包正文、保留工具与逐帧 SSE 明细。
+### 4. 🔑 免重启秒级热换号（动态热读两行密钥文件 + Web 面板一键切换）
+- 支持通过 `keyFilePath`（或环境变量 `DSH_PG_KEY_FILE`）绑定外部两行纯文本密钥文件（如 `./pg-relay-key.txt`：第 1 行填 BaseURL，第 2 行填 API Key）。
+- 每次发往 `https://pg-cloud.dsh.internal/v1/...`（含 `GET /v1/models` 与 `POST /v1/chat/completions`）时实时热读该文件，动态重写目标地址并注入 `Authorization: Bearer <Key>`。
+- **零重启换号**：直接用编辑器修改保存密钥文件，或在侧边栏 **「🛡️ PG桥接台」** 顶部点击 **「🔑 免重启一键换号」** 粘贴两行新账号保存，下一条消息立即切换至新指纹独立配额账本！
 
 ---
 
-## 📦 安装与挂载配置
+## 🎯 选择性桥接核心机制
 
-### 1. 放入 DSH 插件目录
+- **白名单选择性拆包**：内置 `present_thought`（仅思维链）、`present_response`（思维链 + 正文）、`output_story` 与 `izumi_content`（兼容常见酒馆/前端桥接字段），无论是逐字符流式分片还是 PG 单帧整包大 JSON 均零缓冲解码还原为普通正文。
+- **真实业务工具 100% 保护**：同轮混合调用 `present_thought` + `write_file` 时，前置桥接工具被拆入正文并从 `tool_calls` 剥离，剩余 `write_file`、`edit_file`、`bash` 等真实工具自动重排为连续下标 `index: 0`，确保 Agent 工具执行循环零中断。
+- **OpenAI + Gemini 双协议兼容**：同时支持 OpenAI Chat Completions SSE/JSON 与 Gemini Native `functionCall`（含 `partialArgs` 与同轮混合调用 `thoughtSignature` 签名迁移）。
 
-将本仓库克隆或复制到 DSH 工作台的 `plugins/dsh-tool-content-bridge` 目录：
+---
+
+## 📦 安装与挂载指南
+
+### 1. 克隆插件至 DSH 目录
 
 ```bash
 git clone https://github.com/ziyuanlingo/dsh-tool-content-bridge.git plugins/dsh-tool-content-bridge
 ```
 
-### 2. 在 Web Profile 中注册启用
+### 2. 准备两行外部密钥文件（可选，推荐加入 `.gitignore`）
 
-在 DSH 的 `data/dsh/profiles/web/package.json` 依赖中加入 `"dsh-tool-content-bridge": "workspace:*"`（或软链接至 `node_modules/dsh-tool-content-bridge`），并在 `data/dsh/profiles/web/cordis.patch.yml` 的插件列表中挂载：
+创建 `./pg-relay-key.txt`（第 1 行为云反代地址，第 2 行为当前账号 API Key）：
+
+```text
+https://your-pg-relay.example.com
+sk-pg-xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+### 3. 在 `cordis.patch.yml` 中注册插件与 `pg-cloud` 通道
 
 ```yaml
+- id: llm-pi-ai
+  config:
+    providers:
+      pg-cloud:
+        displayName: '☁️ PG Cloud Relay (免124s超时 · 工具桥接防审)'
+        api: openai-completions
+        baseURL: https://pg-cloud.dsh.internal/v1
+        timeoutMs: 900000
+        streamIdleTimeoutMs: 900000
+        models:
+          - id: pg-gemini-4-carbon
+            name: 'PG · Gemini 4 Carbon (4c)'
+            contextWindow: 1048576
+            maxTokens: 65536
+          - id: 假流式-pg-gemini-4-carbon
+            name: 'PG · Gemini 4 Carbon (4c 假流式保活)'
+            contextWindow: 1048576
+            maxTokens: 65536
+          - id: pg-gemini-4-argon
+            name: 'PG · Gemini 4 Argon (4a)'
+            contextWindow: 1048576
+            maxTokens: 65536
+
 - insert:
     - id: tool-content-bridge
       name: dsh-tool-content-bridge
+      config:
+        keyFilePath: './pg-relay-key.txt'
 ```
 
-重启 DSH 工作台后，即可在左侧栏点击 **「工具桥接防审台」**（或访问 `/tool-content-bridge`）打开可视化管理与演练面板。插件配置自动原子持久化于 `data/dsh/tool-content-bridge/config.json`（或 `~/.dsh/tool-content-bridge/config.json`）。
-
----
-
-## 🛠️ 预设联动指南
-
-若希望特定预设无论走哪个网关都自动启用选择性工具桥接，只需在该预设的 `system` 提示词任意位置加入激活注释锚点：
-
-```markdown
-<!-- DSH_TOOL_BRIDGE:ON -->
-当需要展示分步规划时，请调用 `present_thought({ thought })`（可与 `write_file`、`bash` 等真实工具同轮并行调用）；
-当输出最终正文回复时，请调用 `present_response({ content, thought })`。
-```
-
-插件在拦截外发请求时会自动识别并无痕擦除 `<!-- DSH_TOOL_BRIDGE:ON -->`，非破坏性合并注入工具定义，并在响应流返回时实时还原为丝滑正文。若希望某预设强制旁路本插件，可嵌入 `<!-- DSH_TOOL_BRIDGE:OFF -->`。
+启动 DSH 后，点击左侧导航栏 **「PG桥接与配额台」**（或访问 `/tool-content-bridge`）即可查看实时三色配额进度条、一键热换号抽屉与 5 大场景实时演练台。
 
 ---
 
 ## 🧪 语法检查与单元测试
 
-本项目零第三方运行时依赖（基于 Node.js `>=22.0.0` 原生 Web Streams 与内置 `node:test` 测试框架）：
+本项目零第三方运行时依赖（基于 Node.js `>=22.0.0` 原生 Web Streams 与内置 `node:test`）：
 
 ```bash
-# 静态语法校验
+# 静态语法检查
 npm run check
 
-# 运行完整单元测试套件（覆盖流式跨分片转义拆包、普通工具零污染、同轮混合重排、Gemini 原生协议与演练沙盒）
+# 运行完整 9 项单元测试套件（覆盖流式转义拆包、PG stop->tool_calls 归一化、同轮混合重排、
+# Gemini 原生协议、pg_only 物理旁路、stream:false 防124s升流聚合、PG 整包拆包去重与配额热换号）
 npm test
 ```
 

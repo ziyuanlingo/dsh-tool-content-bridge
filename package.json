@@ -1,18 +1,19 @@
 {
   "name": "dsh-tool-content-bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
-  "description": "Selective tool-call to content streaming bridge for DeepSeek Harness (DSH): unpacks whitelisted reasoning/response transport tools in real time over OpenAI & Gemini SSE streams while preserving real workbench tools (write_file, edit_file, bash, etc.) 100% intact.",
+  "description": "PG-isolated selective tool-call to content streaming bridge, anti-124s SSE keepalive upgrader, and daily quota ledger for DeepSeek Harness (DSH): 0% touch on non-PG channels, forces upstream stream:true to defeat 124s gateway timeouts, unpacks whitelisted tools while preserving real workbench tools, and supports zero-restart hot key rotation.",
   "keywords": [
     "deepseek-harness",
     "dsh",
     "plugin",
     "tool-bridge",
-    "sse-streaming",
+    "pg-relay",
+    "sse-keepalive",
+    "anti-124s-timeout",
+    "quota-ledger",
     "openai",
-    "gemini",
-    "reasoning-bridge",
-    "anti-truncation"
+    "gemini"
   ],
   "author": "ZiyuanLingo Studio <founder@ziyuanlingo.com>",
   "license": "MIT",
@@ -29,6 +30,7 @@
   "exports": {
     ".": "./index.mjs",
     "./lib/stream-unpacker": "./lib/stream-unpacker.mjs",
+    "./lib/pg-relay": "./lib/pg-relay.mjs",
     "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./icon": "./icon.svg",
@@ -45,7 +47,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check index.mjs && node --check lib/stream-unpacker.mjs && node --check client.js && node --check web/app.js && node --check test/bridge.test.mjs",
+    "check": "node --check index.mjs && node --check lib/stream-unpacker.mjs && node --check lib/pg-relay.mjs && node --check client.js && node --check web/app.js && node --check test/bridge.test.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dsh": {

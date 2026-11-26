@@ -14,8 +14,10 @@
   --primary-hover: #6b91ff;
   --success: #2fb37d;
   --success-soft: rgba(47, 179, 125, 0.14);
-  --warn: #e09638;
+  --warn: #e69d35;
+  --warn-soft: rgba(230, 157, 53, 0.16);
   --danger: #e54d60;
+  --danger-soft: rgba(229, 77, 96, 0.16);
 }
 
 @media (prefers-color-scheme: light) {
@@ -35,7 +37,9 @@
     --success: #1b9964;
     --success-soft: rgba(27, 153, 100, 0.11);
     --warn: #c47716;
+    --warn-soft: rgba(196, 119, 22, 0.13);
     --danger: #d6384c;
+    --danger-soft: rgba(214, 56, 76, 0.12);
   }
 }
 
@@ -72,17 +76,17 @@ code {
   height: 100vh;
   width: 100%;
   overflow-y: auto;
-  padding: 16px 20px 32px;
+  padding: 15px 18px 32px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 13px;
 }
 
 .topbar {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 14px 16px;
+  padding: 13px 16px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -92,7 +96,7 @@ code {
 }
 
 .brand-wrap {
-  flex: 1 1 520px;
+  flex: 1 1 540px;
   min-width: 0;
 }
 
@@ -104,7 +108,7 @@ code {
 }
 
 .brand-title {
-  font-size: 16px;
+  font-size: 15.8px;
   font-weight: 700;
   color: var(--accent);
 }
@@ -112,7 +116,7 @@ code {
 .brand-desc {
   margin: 6px 0 0;
   color: var(--text-muted);
-  font-size: 12.8px;
+  font-size: 12.6px;
 }
 
 .topbar-actions {
@@ -145,6 +149,18 @@ code {
   border: 1px solid rgba(47, 179, 125, 0.32);
 }
 
+.badge-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid rgba(230, 157, 53, 0.38);
+}
+
+.badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid rgba(229, 77, 96, 0.42);
+}
+
 .badge-muted {
   background: var(--bg-elevated);
   color: var(--text-muted);
@@ -171,6 +187,242 @@ code {
   color: var(--danger);
 }
 
+/* 红金换号预警横幅 */
+.quota-alert-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  border-radius: 10px;
+  border: 1.5px solid #e69d35;
+  background: linear-gradient(90deg, rgba(229, 77, 96, 0.18), rgba(230, 157, 53, 0.16));
+  color: var(--text-main);
+  font-weight: 600;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.quota-alert-banner.exhausted {
+  border-color: var(--danger);
+  background: linear-gradient(90deg, rgba(229, 77, 96, 0.25), rgba(230, 157, 53, 0.2));
+}
+
+.quota-alert-text {
+  flex: 1 1 400px;
+  font-size: 13px;
+}
+
+.btn-gold {
+  background: linear-gradient(135deg, #e54d60, #e69d35);
+  border-color: transparent;
+  color: #fff;
+}
+
+/* 顶置 PG 配额仪表盘卡片 */
+.pg-quota-hero {
+  border: 1px solid rgba(236, 106, 160, 0.32);
+  background: linear-gradient(180deg, rgba(236, 106, 160, 0.05) 0%, var(--bg-card) 42%);
+}
+
+.hero-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pg-account-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pg-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 12.2px;
+}
+
+.meta-k {
+  color: var(--text-muted);
+}
+
+.quota-meters-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.quota-meter-card {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.quota-meter-card.meter-danger {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.quota-meter-card.meter-warn {
+  border-color: var(--warn);
+}
+
+.meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.meter-title {
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.meter-numbers {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-weight: 700;
+  font-size: 12.5px;
+}
+
+.meter-track {
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.fill-c4 {
+  background: linear-gradient(90deg, #ec6aa0, #ff857a);
+}
+
+.fill-a4 {
+  background: linear-gradient(90deg, #527dff, #8a6bff);
+}
+
+.fill-token {
+  background: linear-gradient(90deg, #2fb37d, #e69d35);
+}
+
+.fill-danger {
+  background: linear-gradient(90deg, #e54d60, #ff8b3d) !important;
+}
+
+.meter-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* 换号与校准抽屉 */
+.drawer-box {
+  background: var(--bg-input);
+  border: 1px dashed var(--accent);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.btn-close-mini {
+  background: transparent;
+  border: 0;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 14px;
+  padding: 2px 6px;
+}
+
+.drawer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.textarea {
+  width: 100%;
+  background: var(--bg-card);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  resize: vertical;
+  outline: none;
+}
+
+.textarea:focus {
+  border-color: var(--primary);
+}
+
+.adjust-grid-6 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 9px;
+}
+
+.today-accounts-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.acct-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  font-family: "JetBrains Mono", Consolas, monospace;
+}
+
+.acct-chip.current {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .stats-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
@@ -182,7 +434,7 @@ code {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 11px 14px;
+  padding: 10px 14px;
 }
 
 .stat-label {
@@ -192,7 +444,7 @@ code {
 
 .stat-value {
   margin-top: 3px;
-  font-size: 21px;
+  font-size: 20px;
   font-weight: 700;
 }
 
@@ -203,7 +455,7 @@ code {
 .main-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
-  gap: 14px;
+  gap: 13px;
   align-items: start;
 }
 
@@ -216,7 +468,7 @@ code {
 .col-stack {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 13px;
   min-width: 0;
 }
 
@@ -224,10 +476,10 @@ code {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 15px 16px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
   flex-shrink: 0;
 }
 
@@ -241,13 +493,13 @@ code {
 
 .card-head h2 {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 14.3px;
   font-weight: 700;
 }
 
 .card-sub {
-  margin: -4px 0 0;
-  font-size: 12.5px;
+  margin: -3px 0 0;
+  font-size: 12.3px;
   color: var(--text-muted);
 }
 
@@ -264,7 +516,7 @@ code {
 }
 
 .form-label {
-  font-size: 12.5px;
+  font-size: 12.3px;
   font-weight: 600;
   color: var(--text-main);
 }
@@ -275,8 +527,8 @@ code {
   color: var(--text-main);
   border: 1px solid var(--border);
   border-radius: 7px;
-  padding: 7px 10px;
-  font-size: 13px;
+  padding: 6px 10px;
+  font-size: 12.8px;
   font-family: inherit;
   outline: none;
 }
@@ -287,7 +539,7 @@ code {
 
 .mode-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
   gap: 8px;
 }
 
@@ -315,11 +567,11 @@ code {
 
 .mode-option-title {
   font-weight: 600;
-  font-size: 12.8px;
+  font-size: 12.6px;
 }
 
 .mode-option-desc {
-  font-size: 11.8px;
+  font-size: 11.6px;
   color: var(--text-muted);
   margin-top: 2px;
 }
@@ -330,23 +582,33 @@ code {
   border-radius: 8px;
   padding: 8px 11px;
   font-family: "JetBrains Mono", Consolas, monospace;
-  font-size: 11.8px;
+  font-size: 11.6px;
   color: var(--text-muted);
   white-space: pre-wrap;
 }
 
 .checkbox-line {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 7px;
-  font-size: 12.8px;
+  font-size: 12.5px;
   cursor: pointer;
   user-select: none;
 }
 
+.checkbox-line input {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
 .checkbox-line.compact {
+  align-items: center;
   font-size: 12px;
   white-space: nowrap;
+}
+
+.checkbox-line.compact input {
+  margin-top: 0;
 }
 
 .chip-list {
@@ -392,7 +654,7 @@ code {
 .tool-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .tool-row {
@@ -400,7 +662,7 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 11px;
+  padding: 8px 11px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg-input);
@@ -459,7 +721,7 @@ code {
   color: var(--text-main);
   border-radius: 7px;
   padding: 6px 12px;
-  font-size: 12.8px;
+  font-size: 12.6px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -513,14 +775,14 @@ code {
 
 .sim-preset-bar {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
   gap: 7px;
 }
 
 .btn-sim {
   text-align: left;
   padding: 8px 10px;
-  font-size: 12.2px;
+  font-size: 12px;
   background: var(--bg-input);
   white-space: normal;
   line-height: 1.35;
@@ -583,7 +845,7 @@ code {
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 240px;
+  max-height: 230px;
   overflow-y: auto;
 }
 
@@ -594,7 +856,7 @@ code {
 
 .raw-sse-details summary {
   cursor: pointer;
-  font-size: 12.3px;
+  font-size: 12.2px;
   color: var(--text-muted);
   user-select: none;
 }
@@ -607,7 +869,7 @@ code {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 240px;
+  max-height: 230px;
   overflow-y: auto;
 }
 
@@ -626,6 +888,6 @@ code {
 
 .empty-hint {
   color: var(--text-muted);
-  font-size: 12.5px;
+  font-size: 12.3px;
   padding: 8px 2px;
 }

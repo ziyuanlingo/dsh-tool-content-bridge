@@ -83,7 +83,7 @@ window.__ModuleLoader__.load({
                 'div',
                 { style: FRAME_STYLE, 'data-tool-content-bridge-frame-host': '' },
                 React.createElement('iframe', {
-                    title: '选择性工具桥接防审工作台',
+                    title: 'PG 专属工具桥接与配额管家工作台',
                     src,
                     style: IFRAME_STYLE,
                 })
@@ -129,7 +129,7 @@ window.__ModuleLoader__.load({
                     name: 'conversation.view',
                     id: PANEL_ID,
                     order: 29,
-                    label: '🛡️ 工具桥接台',
+                    label: '🛡️ PG桥接台',
                 }, ConversationTabView));
 
                 ctx.slots.inject('main', () => ctx.slots.register({
@@ -141,7 +141,7 @@ window.__ModuleLoader__.load({
                     name: 'sidebar.panellist',
                     id: PANEL_ID,
                     order: 33,
-                    label: '工具桥接防审台',
+                    label: 'PG桥接与配额台',
                 }, BridgeIcon));
             },
         };

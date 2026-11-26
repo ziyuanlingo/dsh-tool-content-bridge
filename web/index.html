@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>🛡️ DSH 选择性工具调用桥接工作台 (Tool-to-Content Bridge)</title>
+  <title>🛡️ DSH PG 专属工具桥接防审 &amp; 配额管家工作台</title>
   <link rel="stylesheet" href="/tool-content-bridge/app.css" />
 </head>
 <body>
@@ -12,12 +12,13 @@
     <header class="topbar">
       <div class="brand-wrap">
         <div class="brand-title-row">
-          <span class="brand-title">🛡️ DSH 选择性工具调用桥接工作台</span>
-          <span id="modeBadge" class="badge badge-accent">✨ 智能感知模式 (smart)</span>
-          <span class="badge badge-muted">v1.0.0 · OpenAI &amp; Gemini 双协议流式</span>
+          <span class="brand-title">🛡️ DSH PG 专属工具桥接防审 &amp; 配额管家工作台</span>
+          <span id="modeBadge" class="badge badge-accent">🛡️ PG 专属隔离模式 (pg_only)</span>
+          <span id="keepaliveBadge" class="badge badge-success">⚡ 防 124s 超时强制流式保活：已开启</span>
+          <span class="badge badge-muted">v1.1.0 · 热读 pg-relay-key.txt · 普通渠道 0 干扰</span>
         </div>
         <p class="brand-desc">
-          在严苛外审反代渠道（如 PG 网关）下，将白名单桥接工具（<code>present_thought</code> / <code>present_response</code> / <code>output_story</code>）实时流式拆包还原为普通对话正文，同时 <strong>100% 原样保留</strong> <code>write_file</code>、<code>edit_file</code>、<code>read_file</code>、<code>bash</code> 等真实工作台业务工具。
+          默认开启 <strong>PG 专属物理隔离 (<code>pg_only</code>)</strong>，对普通 Vertex 流式抗截断等非 PG 渠道 100% 第一行直通 0 干扰；仅在 PG 云反代 / 专属网关下强制上游 <code>stream: true</code> 破除 124 秒超时，将 <code>present_thought</code> / <code>present_response</code> 无损拆包为正文并 100% 保留 <code>write_file</code> 等真实业务工具。
         </p>
       </div>
       <div class="topbar-actions">
@@ -29,15 +30,166 @@
 
     <div id="toastBar" class="toast hidden"></div>
 
-    <!-- 实时统计卡片行 -->
+    <!-- 顶置红金换号预警横幅（超限或接近上限时自动亮起） -->
+    <div id="quotaAlertBanner" class="quota-alert-banner hidden">
+      <div class="quota-alert-text" id="quotaAlertText"></div>
+      <button id="btnBannerOpenSwitch" class="btn btn-gold btn-sm" type="button">🔑 立即粘贴换号</button>
+    </div>
+
+    <!-- 全新顶置核心模块：☁️ PG 云反代当前账号配额仪表盘 & 免重启一键换号 -->
+    <section class="panel-card pg-quota-hero">
+      <div class="card-head">
+        <div class="hero-title-group">
+          <h2>☁️ PG 云反代当前账号每日配额仪表盘</h2>
+          <span id="pgRelayStatusBadge" class="badge badge-success">🟢 热同步就绪</span>
+          <span id="pgDateBadge" class="badge badge-muted">📅 今日账本</span>
+        </div>
+        <div class="hero-actions">
+          <button id="btnToggleAdjustDrawer" class="btn btn-ghost btn-sm" type="button">⚖️ 校准计数 / 阈值</button>
+          <button id="btnToggleSwitchDrawer" class="btn btn-secondary btn-sm" type="button">🔑 免重启一键换号 (写入 pg-relay-key.txt)</button>
+        </div>
+      </div>
+
+      <!-- 当前热读账号元信息条 -->
+      <div class="pg-account-strip">
+        <div class="pg-meta-pill">
+          <span class="meta-k">🌐 云反代网关</span>
+          <code id="pgHostLabel">-</code>
+        </div>
+        <div class="pg-meta-pill">
+          <span class="meta-k">🔐 当前密钥掩码</span>
+          <code id="pgMaskedKeyLabel">-</code>
+        </div>
+        <div class="pg-meta-pill">
+          <span class="meta-k">🧬 SHA-256 账本指纹</span>
+          <code id="pgFingerprintLabel">#-</code>
+        </div>
+        <div class="pg-meta-pill">
+          <span class="meta-k">📄 热读密钥文件</span>
+          <code id="pgFileLabel">pg-relay-key.txt</code>
+        </div>
+      </div>
+
+      <!-- 三色配额进度条（4c / 150 · 4a / 150 · Token / 2000万） -->
+      <div class="quota-meters-grid">
+        <div class="quota-meter-card" id="meterCardC4">
+          <div class="meter-head">
+            <span class="meter-title">🔥 4c · Gemini 4 Carbon</span>
+            <span class="meter-numbers" id="meterTextC4">0 / 150 条</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill fill-c4" id="meterBarC4" style="width: 0%"></div>
+          </div>
+          <div class="meter-foot">
+            <span>涵盖标准 / 假流式 / 抗截断变体</span>
+            <span id="meterPctC4">0%</span>
+          </div>
+        </div>
+
+        <div class="quota-meter-card" id="meterCardA4">
+          <div class="meter-head">
+            <span class="meter-title">💎 4a · Gemini 4 Argon</span>
+            <span class="meter-numbers" id="meterTextA4">0 / 150 条</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill fill-a4" id="meterBarA4" style="width: 0%"></div>
+          </div>
+          <div class="meter-foot">
+            <span>涵盖标准 / 假流式 / 抗截断变体</span>
+            <span id="meterPctA4">0%</span>
+          </div>
+        </div>
+
+        <div class="quota-meter-card" id="meterCardToken">
+          <div class="meter-head">
+            <span class="meter-title">🪙 单号每日总 Token</span>
+            <span class="meter-numbers" id="meterTextToken">0 / 20.00M</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill fill-token" id="meterBarToken" style="width: 0%"></div>
+          </div>
+          <div class="meter-foot">
+            <span id="meterOtherNote">其他模型: 0 条 · 任一达标即提醒换号</span>
+            <span id="meterPctToken">0%</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 抽屉 A：免重启一键换号（直接写入 pg-relay-key.txt） -->
+      <div id="switchKeyDrawer" class="drawer-box hidden">
+        <div class="drawer-head">
+          <strong>🔑 免重启热换号（直接原子写入密钥文件，下一条请求秒级切换独立账本！）</strong>
+          <button id="btnCloseSwitchDrawer" class="btn-close-mini" type="button">✕</button>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label class="form-label" for="inpRelayTwoLine">方式一：直接粘贴两行完整账号（第1行 BaseURL，第2行 API Key）</label>
+            <textarea id="inpRelayTwoLine" class="textarea" rows="3" placeholder="https://your-pg-relay.example.com&#10;sk-pg-xxxxxxxxxxxxxxxxxxxxxxxx"></textarea>
+          </div>
+          <div class="form-group">
+            <label class="form-label">方式二：分栏填写（留空某项则保留原文件对应行）</label>
+            <input id="inpRelayBaseUrl" class="input" type="text" placeholder="第 1 行 BaseURL，例如 https://..." />
+            <input id="inpRelayApiKey" class="input" type="password" placeholder="第 2 行 新账号 API Key（绝不明文记入日志）" style="margin-top:6px;" />
+          </div>
+        </div>
+        <div class="drawer-actions">
+          <span class="card-sub">💡 提示：直接用编辑器修改保存本地 <code>pg-relay-key.txt</code> 同样免重启实时生效</span>
+          <button id="btnApplySwitchKey" class="btn btn-primary" type="button">💾 写入 pg-relay-key.txt 立即换号</button>
+        </div>
+        <div id="todayAccountsWrap" class="today-accounts-list"></div>
+      </div>
+
+      <!-- 抽屉 B：手动微调当前账号已用计数与阈值 -->
+      <div id="adjustQuotaDrawer" class="drawer-box hidden">
+        <div class="drawer-head">
+          <strong>⚖️ 手动校准当前账号今日已用计数 &amp; 每日安全上限阈值</strong>
+          <button id="btnCloseAdjustDrawer" class="btn-close-mini" type="button">✕</button>
+        </div>
+        <div class="adjust-grid-6">
+          <div class="form-group">
+            <label class="form-label" for="inpUsedC4">当前已用 4c 条数</label>
+            <input id="inpUsedC4" class="input" type="number" min="0" value="0" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inpUsedA4">当前已用 4a 条数</label>
+            <input id="inpUsedA4" class="input" type="number" min="0" value="0" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inpUsedTokens">当前已用总 Token</label>
+            <input id="inpUsedTokens" class="input" type="number" min="0" value="0" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inpLimitC4">4c 每日上限</label>
+            <input id="inpLimitC4" class="input" type="number" min="1" value="150" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inpLimitA4">4a 每日上限</label>
+            <input id="inpLimitA4" class="input" type="number" min="1" value="150" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inpLimitTokens">总 Token 每日上限</label>
+            <input id="inpLimitTokens" class="input" type="number" min="1000" value="20000000" />
+          </div>
+        </div>
+        <div class="drawer-actions">
+          <label class="checkbox-line compact">
+            <input id="chkClearUpstreamExhausted" type="checkbox" />
+            <span>同时解除上游 429/403 耗尽锁定标记</span>
+          </label>
+          <button id="btnSaveQuotaAdjust" class="btn btn-secondary" type="button">✅ 保存计数与阈值校准</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 实时拦截统计卡片行 -->
     <section class="stats-grid">
       <div class="stat-card">
-        <div class="stat-label">累计扫描 LLM 请求</div>
+        <div class="stat-label">累计接管 PG 请求</div>
         <div id="statInspected" class="stat-value">0</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">无损合并注入 Schema</div>
-        <div id="statInjected" class="stat-value stat-primary">0</div>
+        <div class="stat-label">防124s自动升流 (stream:true)</div>
+        <div id="statUpgraded" class="stat-value stat-primary">0</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">成功拆包桥接调用数</div>
@@ -52,54 +204,69 @@
     <div class="main-grid">
       <!-- 左侧配置列 -->
       <div class="col-stack">
-        <!-- 模块一：智能作用域与思维链呈现配置 -->
+        <!-- 模块一：PG 专属物理隔离与抗 124s 超时配置 -->
         <section class="panel-card">
           <div class="card-head">
-            <h2>⚙️ 一、智能激活作用域与思维链呈现配置</h2>
+            <h2>⚙️ 一、PG 专属物理隔离与抗 124s 超时配置</h2>
           </div>
 
           <div class="form-group">
-            <label class="form-label">激活作用域模式（自动持久化至 <code>config.json</code>）</label>
+            <label class="form-label">激活作用域模式（默认强烈推荐 <code>pg_only</code> 零干扰隔离）</label>
             <div class="mode-cards" id="modeCards">
               <label class="mode-option">
-                <input type="radio" name="bridgeMode" value="smart" checked />
+                <input type="radio" name="bridgeMode" value="pg_only" checked />
                 <div class="mode-option-body">
-                  <div class="mode-option-title">✨ 智能感知 (<code>smart</code> · 推荐)</div>
-                  <div class="mode-option-desc">当请求携带 <code>&lt;!-- DSH_TOOL_BRIDGE:ON --&gt;</code> 预设标记或命中下方严苛渠道 URL 时注入工具；对一切响应中的白名单工具兜底拆包。</div>
+                  <div class="mode-option-title">🛡️ PG 专属物理隔离 (<code>pg_only</code> · 默认推荐)</div>
+                  <div class="mode-option-desc">仅接管 <code>pg-cloud</code>、<code>pg-relay-key.txt</code> 云反代与自定义 PG 端口；对普通 Vertex 凭证直连、本地 <code>:8317</code>、AIS 等一切普通渠道 <strong>100% 第一行物理直通 0 干扰</strong>！</div>
                 </div>
               </label>
               <label class="mode-option">
-                <input type="radio" name="bridgeMode" value="always" />
+                <input type="radio" name="bridgeMode" value="smart" />
                 <div class="mode-option-body">
-                  <div class="mode-option-title">🌐 全局常驻注入 (<code>always</code>)</div>
-                  <div class="mode-option-desc">对所有外部 LLM 请求非破坏性追加桥接工具 Schema，并实时拆包还原响应。</div>
+                  <div class="mode-option-title">✨ 标记感知模式 (<code>smart</code>)</div>
+                  <div class="mode-option-desc">当请求携带 <code>&lt;!-- DSH_TOOL_BRIDGE:ON --&gt;</code> 标记或命中 PG URL 列表时激活。</div>
                 </div>
               </label>
               <label class="mode-option">
                 <input type="radio" name="bridgeMode" value="unpack_only" />
                 <div class="mode-option-body">
-                  <div class="mode-option-title">📦 仅响应侧被动拆包 (<code>unpack_only</code>)</div>
-                  <div class="mode-option-desc">不主动向请求注入工具（适合自带工具定义的预设），只要响应出现白名单工具即实时拆包为正文。</div>
+                  <div class="mode-option-title">📦 仅响应被动拆包 (<code>unpack_only</code>)</div>
+                  <div class="mode-option-desc">不注入工具 Schema，仅对响应中出现的白名单工具拆包为正文。</div>
                 </div>
               </label>
               <label class="mode-option">
                 <input type="radio" name="bridgeMode" value="off" />
                 <div class="mode-option-body">
                   <div class="mode-option-title">⏸️ 完全旁路关闭 (<code>off</code>)</div>
-                  <div class="mode-option-desc">暂停所有请求检查与响应拆包，100% 原始透传。</div>
+                  <div class="mode-option-desc">暂停所有 PG 路由重写、流式保活与拆包。</div>
                 </div>
               </label>
             </div>
+          </div>
+
+          <div class="form-group">
+            <label class="checkbox-line">
+              <input id="chkForceUpstreamStream" type="checkbox" checked />
+              <span>⚡ <strong>防 124 秒超时强制流式保活</strong>：发往 PG 时一律强制 <code>stream: true</code> + <code>include_usage</code>，若下游传 <code>stream: false</code> 自动在内部收完流并聚合成标准 JSON 返回</span>
+            </label>
+            <label class="checkbox-line">
+              <input id="chkEnforceQuota" type="checkbox" checked />
+              <span>🚨 <strong>单号每日配额熔断与对话流温柔提醒</strong>：4c/4a/Token 任一达标或上游 429 时直接在对话气泡提醒换号</span>
+            </label>
+            <label class="checkbox-line">
+              <input id="chkStripMarker" type="checkbox" checked />
+              <span>🧹 转发给上游前自动无痕擦除系统提示词中的 <code>&lt;!-- DSH_TOOL_BRIDGE:ON --&gt;</code> 激活注释</span>
+            </label>
           </div>
 
           <div class="form-row-2">
             <div class="form-group">
               <label class="form-label" for="selThoughtStyle">思维链 (<code>thought</code>) 桥接呈现样式</label>
               <select id="selThoughtStyle" class="select">
-                <option value="thinking_tag">🏷️ &lt;thinking&gt; 结构化思维折叠标签（推荐）</option>
+                <option value="thinking_tag">🏷️ &lt;thinking&gt; 结构化思维折叠框（默认推荐）</option>
                 <option value="details">📂 &lt;details&gt; HTML 原生折叠块</option>
                 <option value="reasoning_content">🧠 注入原生 reasoning_content / thought 字段</option>
-                <option value="custom_tag">✨ 自定义 XML 思维链标签包裹</option>
+                <option value="custom_tag">🏷️ 自定义 XML 标签包裹</option>
                 <option value="plain">📄 纯文本段落直出</option>
               </select>
             </div>
@@ -112,17 +279,10 @@
           <div class="preview-strip" id="thoughtStylePreview"></div>
 
           <div class="form-group">
-            <label class="checkbox-line">
-              <input id="chkStripMarker" type="checkbox" checked />
-              <span>转发给上游前自动无痕擦除系统提示词中的 <code>&lt;!-- DSH_TOOL_BRIDGE:ON --&gt;</code> 激活注释</span>
-            </label>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">严苛外审渠道 URL 自动匹配关键词（<code>smart</code> 模式下命中即自动激活合并注入）</label>
+            <label class="form-label">PG 专属网关 URL 识别白名单（除自动识别 <code>pg-relay-key.txt</code> 域名外的额外规则）</label>
             <div id="urlTagList" class="chip-list"></div>
             <div class="inline-add">
-              <input id="inpNewUrlPattern" class="input" type="text" placeholder="输入 URL 子串（如 :18802、/pg/）或 /正则/i 后点击添加" />
+              <input id="inpNewUrlPattern" class="input" type="text" placeholder="输入 PG 本地端口或标识（如 :18802、pg-bridge）后添加" />
               <button id="btnAddUrlPattern" class="btn btn-secondary" type="button">➕ 添加规则</button>
             </div>
           </div>
@@ -135,7 +295,7 @@
             <span class="badge badge-success">非白名单工具 100% 原样保留</span>
           </div>
           <p class="card-sub">
-            勾选「响应拆包」表示响应中遇到该工具时实时转为正文；勾选「注入 Schema」表示激活时非破坏性追加进请求 <code>tools</code> 数组（保留 <code>write_file</code> 等原有工具）。
+            勾选「响应拆包」在 PG 一次性返回工具时还原为普通正文；勾选「注入 Schema」非破坏性合并进 <code>tools</code> 数组（保留 <code>write_file</code> 等原有工具）。
           </p>
 
           <div id="bridgeToolList" class="tool-list"></div>
@@ -162,17 +322,18 @@
       <div class="col-stack">
         <section class="panel-card sandbox-card">
           <div class="card-head">
-            <h2>🧪 三、实时流式桥接演练台（Live Stream Sandbox）</h2>
+            <h2>🧪 三、实时流式保活 &amp; 整包拆包演练台</h2>
             <span id="simStatusBadge" class="badge badge-accent">待命就绪</span>
           </div>
           <p class="card-sub">
-            点击下方预设场景，直接通过插件真实的 <code>fetch</code> 拦截与 SSE 双分片流式解码状态机进行端到端自测验证 ✨
+            点击下方场景直接验证 PG 假流式心跳保活、<code>stream: false</code> 自动升流防 124s 超时聚合、以及同轮混合工具无损拆包 ✨
           </p>
 
           <div class="sim-preset-bar">
+            <button class="btn btn-sim active" data-preset="pg_keepalive_nonstream" type="button">☁️ 场景 E：PG 防124s超时 (stream:false 升流心跳保活 + 整包拆包聚合)</button>
+            <button class="btn btn-sim" data-preset="mixed_same_turn" type="button">⚡ 场景 C：同轮混合 (present_thought + write_file)</button>
             <button class="btn btn-sim" data-preset="pure_bridge" type="button">🌸 场景 A：纯思维链+正文桥接</button>
-            <button class="btn btn-sim" data-preset="real_tool_only" type="button">🛠️ 场景 B：普通 write_file 不桥接</button>
-            <button class="btn btn-sim active" data-preset="mixed_same_turn" type="button">⚡ 场景 C：同轮混合 (present_thought + write_file)</button>
+            <button class="btn btn-sim" data-preset="real_tool_only" type="button">🛠️ 场景 B：普通 write_file + stop 修正</button>
             <button class="btn btn-sim" data-preset="gemini_native_merge" type="button">💎 场景 D：Gemini 原生合并 &amp; 签名迁移</button>
           </div>
 
@@ -184,7 +345,7 @@
                 <span>📥 拆包还原后的下游普通正文 (<code>content</code>)</span>
                 <span id="simFinishBadge" class="badge badge-muted">finish_reason: -</span>
               </div>
-              <pre id="simContentOut" class="code-view">点击上方任意场景运行实时 SSE 流式拆包演练...</pre>
+              <pre id="simContentOut" class="code-view">点击上方任意场景运行实时保活拆包演练...</pre>
               <div id="simReasoningWrap" class="hidden">
                 <div class="sim-subhead">🧠 原生 <code>reasoning_content / thought</code> 通道输出</div>
                 <pre id="simReasoningOut" class="code-view compact"></pre>
@@ -201,18 +362,18 @@
           </div>
 
           <details class="raw-sse-details">
-            <summary>🔍 展开查看请求侧合并后 <code>tools</code> 列表与下游逐帧 SSE 明细</summary>
+            <summary>🔍 展开查看请求侧合并后 <code>tools</code>、流式升流标记与下游返回明细</summary>
             <pre id="simRawEventsOut" class="code-view compact"></pre>
           </details>
         </section>
 
         <section class="panel-card">
           <div class="card-head">
-            <h2>📜 四、最近桥接审计流（零正文隐私记录）</h2>
+            <h2>📜 四、最近 PG 桥接审计流（脱敏指纹 · 零密钥零正文记录）</h2>
             <button id="btnClearStats" class="btn btn-ghost btn-sm" type="button">🧹 清空计数与日志</button>
           </div>
           <div id="recentEventsBox" class="events-box">
-            <div class="empty-hint">暂无近期拦截记录，发起对话或运行演练后将实时显示桥接统计。</div>
+            <div class="empty-hint">暂无近期 PG 拦截记录（普通 Vertex 等渠道 100% 物理直通不留痕）</div>
           </div>
         </section>
       </div>
