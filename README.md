@@ -4,10 +4,10 @@
 
 **Custom-Route Selective Tool-Call Streaming Bridge, Anti-124s SSE Keepalive Upgrader & Pure Telemetry Workbench for DeepSeek Harness (DSH)**
 
-[![Version](https://img.shields.io/badge/Version-v1.2.0-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-tool-content-bridge/releases/tag/v1.2.0)
+[![Version](https://img.shields.io/badge/Version-v1.2.1-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-tool-content-bridge/releases/tag/v1.2.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933.svg)](https://nodejs.org/)
-[![Tests](https://img.shields.io/badge/Tests-9%2F9%20Passing-2fb37d.svg)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-10%2F10%20Passing-2fb37d.svg)](#development--testing)
 
 ---
 
@@ -17,11 +17,11 @@ When routing DeepSeek Harness (DSH / Cordis) traffic through strict reverse prox
 1. **Post-generation content scrubbing**: Strict intermediary gateways may clear plain-text assistant bodies or strip native reasoning blocks, whereas structured tool-call JSON payloads pass intact.
 2. **124-second gateway timeouts (`HTTP 524`)**: Non-streaming (`stream: false`) structured extraction or long-reasoning turns exceeding ~100–124 seconds without byte activity are abruptly terminated by Cloudflare edge proxies.
 
-**`dsh-tool-content-bridge` (`v1.2.0`)** resolves both challenges cleanly without touching your ordinary channels. Equipped with a **Global Switch**, **per-route custom matching rules**, **forced upstream SSE keepalive with transparent JSON re-aggregation**, **pure zero-blocking request/token telemetry**, and a **real-time trilingual (`EN | 中文 | 日本語`) Web Workbench**, it keeps Agent tool loops 100% intact.
+**`dsh-tool-content-bridge` (`v1.2.1`)** resolves both challenges cleanly without touching your ordinary channels. Equipped with a **Global Switch**, **per-route custom matching rules**, **forced upstream SSE keepalive with transparent JSON re-aggregation**, **multi-turn CoT-suppression history sanitization**, **pure zero-blocking request/token telemetry**, and a **real-time trilingual (`EN | 中文 | 日本語`) Web Workbench**, it keeps Agent tool loops 100% intact.
 
 ---
 
-## Key Features (`v1.2.0`)
+## Key Features (`v1.2.1`)
 
 ### 1. 🧭 Global Toggle & Zero-Hardcoded Custom Route Rules (0% Touch on Unmatched Channels)
 - **Line-1 Physical Passthrough**: When the global switch (`enabled`) is off—or when an outgoing request does not match any enabled `routeRules` entry—the interceptor immediately delegates to `Reflect.apply(baseFetch)` on line 1 without reading the `Request` body or wrapping the `Response` stream.
@@ -37,6 +37,7 @@ When routing DeepSeek Harness (DSH / Cordis) traffic through strict reverse prox
 - **Incremental & Whole-Packet JSON Unpacking**: Built-in whitelisted tools (`present_thought`, `present_response`, `output_story`, `izumi_content`) are decoded on the fly—supporting split `\n`, `\"`, `\uXXXX`, UTF-16 surrogate pairs, and single-frame whole-packet JSON—into assistant reasoning/content (`<thinking>`, `<details>`, native `reasoning_content`, custom XML tag, or plain text).
 - **Same-Turn Mixed Tool Isolation**: When a model invokes `present_thought` alongside `write_file` or `bash` in the same turn, bridge calls are unpacked into text and stripped from `tool_calls`, while real workbench tools are re-indexed contiguously (`index: 0, 1, ...`) so Agent execution loops never break.
 - **Dual Protocol Support**: Works seamlessly with both OpenAI Chat Completions (`SSE` & `JSON`) and Gemini Native (`generateContent` / `streamGenerateContent`, including `partialArgs` and `thoughtSignature` migration).
+- **Multi-Turn CoT-Suppression History Sanitization (`stabilizeMultiTurnCotSuppression`)**: When matched OpenAI-compatible requests carry explicit CoT-suppression anchors (`<thought>Complete.` or `silently thinking token budget: NONE`), residual `reasoning_content` / `reasoning` / `reasoning_details` fields on historical `assistant` messages are automatically stripped so multi-step `tool_result` loops never snowball into unintended upstream reasoning (leaving native-thinking prompts 100% untouched).
 
 ### 4. 📊 Pure Request & Token Telemetry + Genuine Upstream `429` Alerts
 - **Zero Local Hard-Blocking**: Tracks cumulative `4c` (Carbon), `4a` (Argon), `other` model requests, `prompt_tokens`, `completion_tokens`, and `total_tokens` in `usage-stats.json` (overwriting cumulative per-chunk `usage` frames to prevent double-counting) **without ever blocking or throttling requests locally**.
@@ -122,7 +123,7 @@ Zero third-party runtime dependencies (built on Node.js `>=22.0.0` native Web St
 # Static syntax verification across all modules
 npm run check
 
-# Run the 9-part automated unit & E2E simulation test suite
+# Run the 10-part automated unit & E2E simulation test suite
 npm test
 ```
 

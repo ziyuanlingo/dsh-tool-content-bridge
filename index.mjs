@@ -25,6 +25,7 @@ import {
     normalizeBridgeConfig,
     resolveThoughtEnvelope,
     scanAndStripRequestMarkers,
+    stabilizeMultiTurnCotSuppression,
     transformBridgeHttpResponse,
     transformBridgeSseResponse,
     unpackGeminiResponse,
@@ -61,7 +62,7 @@ import {
 export const name = 'tool-content-bridge';
 export const inject = ['webServer'];
 
-export const PLUGIN_VERSION = '1.2.0';
+export const PLUGIN_VERSION = '1.2.1';
 export const BASE_PATH = '/tool-content-bridge';
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const FETCH_BRIDGE_SYM = Symbol.for('dsh-tool-content-bridge.fetch-wrapper');
@@ -1411,6 +1412,7 @@ export {
     resolvePgRouteDecision,
     resolveThoughtEnvelope,
     scanAndStripRequestMarkers,
+    stabilizeMultiTurnCotSuppression,
     transformBridgeHttpResponse,
     transformBridgeSseResponse,
     unpackGeminiResponse,

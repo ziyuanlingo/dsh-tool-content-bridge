@@ -4,10 +4,10 @@
 
 **DeepSeek Harness (DSH) 向けカスタムルート選択的ツール呼び出しブリッジ・124秒タイムアウト回避SSE保活・純粋テレメトリワークベンチ**
 
-[![Version](https://img.shields.io/badge/Version-v1.2.0-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-tool-content-bridge/releases/tag/v1.2.0)
+[![Version](https://img.shields.io/badge/Version-v1.2.1-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-tool-content-bridge/releases/tag/v1.2.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933.svg)](https://nodejs.org/)
-[![Tests](https://img.shields.io/badge/Tests-9%2F9%20Passing-2fb37d.svg)](#開発とテスト)
+[![Tests](https://img.shields.io/badge/Tests-10%2F10%20Passing-2fb37d.svg)](#開発とテスト)
 
 ---
 
@@ -17,11 +17,11 @@ DeepSeek Harness（DSH / Cordis）を厳格なコンテンツ検閲ゲートウ�
 1. **応答生成後の本文消去・思考ブロック除去**：厳格な中継プロキシでは通常のプレーンテキスト応答やネイティブ思考ブロックが後処理で消去される一方、構造化された `tool_calls` の JSON 引数はそのまま通過するケースが多くあります。
 2. **Cloudflare 124秒ゲートウェイタイムアウト（`HTTP 524`）**：非ストリーミング（`stream: false`）で長時間の推論や大規模 JSON 抽出を実行すると、約100〜124秒間バイト応答がない時点でエッジプロキシにより接続が強制切断されます。
 
-**`dsh-tool-content-bridge` (`v1.2.0`)** は、通常の通信チャネルに一切干渉することなく上記2つの課題を透過的に解決します。**マスタースイッチ**、**ハードコード一切なしのカスタムルート一致ルール**、**上流 `stream: true` 強制保活と `stream: false` 自動 JSON 再集約**、**ローカル遮断ゼロの純粋リクエスト／トークン統計**、および **英語・中国語・日本語（`EN | 中文 | 日本語`）リアルタイム切替対応の Web ワークベンチ**を備えています。
+**`dsh-tool-content-bridge` (`v1.2.1`)** は、通常の通信チャネルに一切干渉することなく上記2つの課題を透過的に解決します。**グローバルスイッチ**、**ハードコード一切なしのカスタムルート一致ルール**、**上流 `stream: true` 強制保活と `stream: false` 自動 JSON 再集約**、**マルチターン CoT 抑制時の履歴思考フィールド自動浄化**、**ローカル遮断ゼロの純粋リクエスト／トークン統計**、および **英語・中国語・日本語（`EN | 中文 | 日本語`）リアルタイム切替対応の Web ワークベンチ**を備えています。
 
 ---
 
-## 主な特徴 (`v1.2.0`)
+## 主な特徴 (`v1.2.1`)
 
 ### 1. 🧭 マスタースイッチ＆ゼロ・ハードコードのカスタムルートルール（非該当チャネル干渉 0%）
 - **1行目での物理パススルー（Line-1 Physical Bypass）**：マスタースイッチ（`enabled`）が OFF の場合、または送信リクエストがいずれの有効な `routeRules` にも一致しない場合、インターセプタは1行目で即座に `Reflect.apply(baseFetch)` を呼び出します。`Request` ボディの読み取りも `Response` ストリームのラップも一切行いません。
@@ -37,6 +37,7 @@ DeepSeek Harness（DSH / Cordis）を厳格なコンテンツ検閲ゲートウ�
 - **逐次チャンク＆一括パケット両対応の JSON デコーダ**：登録済みブリッジツール（`present_thought`, `present_response`, `output_story`, `izumi_content`）の JSON 文字列引数をゼロバッファで逐次デコード（分割された `\n`, `\"`, `\uXXXX`, UTF-16 サロゲートペアや単一フレーム一括 JSON に対応）し、思考ブロックとアシスタント本文（`<thinking>`, `<details>`, ネイティブ `reasoning_content`, カスタム XML タグ、プレーンテキスト）へ復元します。
 - **同一ターン混在呼び出しの無傷再インデックス**：同一ターン内で `present_thought` と `write_file` / `bash` が同時に呼び出された場合、ブリッジツールのみを本文へ展開して `tool_calls` から除去し、残りの実ツールを連番（`index: 0, 1, ...`）へ振り直すため、エージェントのツール実行ループが一切途切れません。
 - **OpenAI & Gemini ネイティブ両プロトコル対応**：OpenAI Chat Completions（`SSE` / `JSON`）と Gemini Native（`generateContent` / `streamGenerateContent`、`partialArgs` および混在呼び出し時の `thoughtSignature` 署名引き継ぎを含む）の双方に対応しています。
+- **マルチターン CoT 抑制時の履歴浄化（`stabilizeMultiTurnCotSuppression`）**：一致ルートの OpenAI 互換リクエストに明示的な思考抑制アンカー（`<thought>Complete.` または `silently thinking token budget: NONE`）が含まれる場合、過去の `assistant` メッセージに残存する `reasoning_content` / `reasoning` / `reasoning_details` を自動除去し、複数ステップの `tool_result` ループにおける不要なネイティブ思考の連鎖誘発を防ぎます（通常のネイティブ思考プロンプトには一切触れず保持します）。
 
 ### 4. 📊 純粋なリクエスト・トークン統計＆上流 `429` 到達時のみのキー切替通知
 - **ローカル事前ブロック一切なし**：`usage-stats.json` にて `4c`（Carbon）、`4a`（Argon）、`other` のリクエスト回数および Prompt / Completion / Total トークン数を純粋集計（チャンク毎の累積 `usage` は上書き処理し二重計上を防止）します。**プラグイン側でリクエストを事前遮断することは一切ありません**。
@@ -122,7 +123,7 @@ sk-your-api-key-here
 # 全モジュールの静的構文チェック
 npm run check
 
-# 全9項目の自動ユニットテスト＆E2Eシミュレーションスイートを実行
+# 全10項目の自動ユニットテスト＆E2Eシミュレーションスイートを実行
 npm test
 ```
 

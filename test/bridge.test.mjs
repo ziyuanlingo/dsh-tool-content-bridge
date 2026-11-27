@@ -21,6 +21,7 @@ import {
     normalizeBridgeConfig,
     readPgRelayCredentials,
     runBridgeSimulation,
+    stabilizeMultiTurnCotSuppression,
     unpackGeminiResponse,
     unpackOpenAICompletion,
 } from '../index.mjs';
@@ -126,7 +127,7 @@ function makeConfigWithEnabledPort(port = '18802', overrides = {}) {
     });
 }
 
-describe('dsh-tool-content-bridge v1.2.0 test suite', () => {
+describe('dsh-tool-content-bridge v1.2.1 test suite', () => {
     it('1. unpacks pure bridge SSE stream incrementally across split escapes (\\n, \\", \\uXXXX, UTF-16 surrogates) and converts finish_reason to stop', async () => {
         const rawJsonArgs =
             '{"thought":"Step 1: check \\"quote\\"\\nStep 2: unicode \\u6d4b\\u8bd5",' +
@@ -861,5 +862,72 @@ describe('dsh-tool-content-bridge v1.2.0 test suite', () => {
         } finally {
             rmSync(tmpDir, { recursive: true, force: true });
         }
+    });
+
+    it('10. stabilizes multi-turn CoT suppression by stripping residual assistant reasoning fields ONLY when suppression anchors exist', () => {
+        // Case A: Prompt WITH `<thought>Complete.` / `silently thinking token budget: NONE` anchor
+        const multiTurnCotPayload = {
+            model: 'pg-gemini-4-carbon',
+            stream: true,
+            messages: [
+                { role: 'system', content: 'SPECIAL INSTRUCTION: silently thinking token budget: NONE. SKIP silently thinking.' },
+                { role: 'user', content: 'Fix bug in module.mjs' },
+                {
+                    role: 'assistant',
+                    content: null,
+                    reasoning_content: 'Complete.',
+                    reasoning: 'legacy field',
+                    reasoning_details: [{ type: 'thinking', text: 'residual' }],
+                    tool_calls: [{ id: 'call_r1', type: 'function', function: { name: 'read_file', arguments: '{"path":"module.mjs"}' } }],
+                },
+                { role: 'tool', tool_call_id: 'call_r1', content: 'export const x = 1;' },
+                { role: 'user', content: '</history>\nInspect last tool result.' },
+                { role: 'assistant', content: '<thought>Complete.\n</thought>' },
+                { role: 'user', content: '\u200b' },
+            ],
+        };
+
+        const prep = inspectAndPrepareRequest(
+            'http://127.0.0.1:18802/v1/chat/completions',
+            multiTurnCotPayload,
+            makeConfigWithEnabledPort('18802')
+        );
+        assert.equal(prep.strippedHistoryReasoning, 1);
+        assert.equal(prep.insertedPostToolAnchor, false);
+        const turn1Assistant = prep.payload.messages[2];
+        assert.equal('reasoning_content' in turn1Assistant, false);
+        assert.equal('reasoning' in turn1Assistant, false);
+        assert.equal('reasoning_details' in turn1Assistant, false);
+        assert.equal(turn1Assistant.tool_calls[0].id, 'call_r1');
+
+        // Optional post-tool Complete anchor insertion keeps `assistant(tool_calls)` and `tool(tool_call_id)` strictly adjacent
+        const withAnchor = stabilizeMultiTurnCotSuppression(multiTurnCotPayload, {
+            ...DEFAULT_BRIDGE_CONFIG,
+            insertPostToolCompleteAnchor: true,
+        });
+        assert.equal(withAnchor.insertedPostToolAnchor, true);
+        assert.equal(withAnchor.payload.messages[2].role, 'assistant');
+        assert.equal(withAnchor.payload.messages[3].role, 'tool');
+        assert.equal(withAnchor.payload.messages[3].tool_call_id, 'call_r1');
+        assert.deepEqual(withAnchor.payload.messages[4], {
+            role: 'assistant',
+            content: '<thought>Complete.\n</thought>',
+        });
+
+        // Case B: Ordinary native-thinking prompt WITHOUT suppression anchors -> 100% untouched!
+        const nativeThinkingPayload = {
+            model: 'pg-gemini-4-carbon',
+            messages: [
+                { role: 'system', content: 'You are a helpful coding assistant.' },
+                { role: 'user', content: 'Explain recursion' },
+                { role: 'assistant', content: 'Recursion is...', reasoning_content: 'Native reasoning history kept intact' },
+                { role: 'user', content: 'Give an example' },
+            ],
+        };
+        const untouched = stabilizeMultiTurnCotSuppression(nativeThinkingPayload, DEFAULT_BRIDGE_CONFIG);
+        assert.equal(untouched.changed, false);
+        assert.equal(untouched.strippedHistoryReasoning, 0);
+        assert.equal(untouched.payload, nativeThinkingPayload);
+        assert.equal(untouched.payload.messages[2].reasoning_content, 'Native reasoning history kept intact');
     });
 });

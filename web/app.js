@@ -4,7 +4,7 @@
 
     const I18N = {
         en: {
-            docTitle: '🛡️ DSH Tool Content Bridge & Telemetry Workbench v1.2.0',
+            docTitle: '🛡️ DSH Tool Content Bridge & Telemetry Workbench v1.2.1',
             brandTitle: '🛡️ DSH Custom-Route Tool Bridge & Telemetry Workbench',
             globalSwitchTip: 'Toggle entire bridge plugin (100% line-1 physical passthrough when disabled)',
             globalOn: '🟢 Plugin: Enabled',
@@ -13,7 +13,7 @@
             routePausedSummary: '⏸️ Routing Paused ({total} rules standby)',
             keepaliveOn: '⚡ Anti-124s SSE Keepalive: ON (stream:true)',
             keepaliveOff: '⏸️ Force SSE Keepalive: OFF',
-            zeroTouchBadge: 'v1.2.0 · 0% Touch on Unmatched · 0 Local Blocking',
+            zeroTouchBadge: 'v1.2.1 · 0% Touch on Unmatched · 0 Local Blocking',
             brandSubTip: 'Only requests matching an <strong>enabled custom route rule</strong> below undergo non-destructive tool schema merging, forced upstream <code>stream: true</code> anti-124s keepalive, and selective unpacking. Unmatched channels (Vertex, local <code>:8317</code>, OpenAI, DeepSeek) take <strong>100% line-1 physical passthrough</strong>, with zero local request blocking.',
             btnRefresh: '🔄 Refresh',
             btnResetConfig: '↺ Reset Defaults',
@@ -164,7 +164,7 @@
             toastSimErr: 'Simulation failed: {err}',
         },
         'zh-CN': {
-            docTitle: '🛡️ DSH 自定义路由工具桥接与用量统计工作台 v1.2.0',
+            docTitle: '🛡️ DSH 自定义路由工具桥接与用量统计工作台 v1.2.1',
             brandTitle: '🛡️ DSH 自定义路由工具桥接 & 用量统计工作台',
             globalSwitchTip: '一键开启或关闭整个桥接插件（关闭时 100% 第一行物理直通）',
             globalOn: '🟢 总开关：已开启',
@@ -173,7 +173,7 @@
             routePausedSummary: '⏸️ 路由桥接暂停 ({total} 条规则待命)',
             keepaliveOn: '⚡ 防 124s 超时流式保活：已开启 (stream:true)',
             keepaliveOff: '⏸️ 强制流式保活：已关闭',
-            zeroTouchBadge: 'v1.2.0 · 未命中渠道 0 干扰 · 本地 0 拦截',
+            zeroTouchBadge: 'v1.2.1 · 未命中渠道 0 干扰 · 本地 0 拦截',
             brandSubTip: '仅命中下方<strong>「已启用」自定义路由规则</strong>的请求才会执行非破坏性工具 Schema 合并、强制上游 <code>stream: true</code> 破除 124 秒超时与白名单拆包；Vertex 直连、本地 <code>:8317</code>、OpenAI、DeepSeek 等未命中渠道 <strong>100% 第一行物理旁路零干扰</strong>，且本地绝不硬拦截请求次数。',
             btnRefresh: '🔄 刷新状态',
             btnResetConfig: '↺ 恢复默认',
@@ -324,7 +324,7 @@
             toastSimErr: '演练执行失败：{err}',
         },
         ja: {
-            docTitle: '🛡️ DSH カスタムルート・ツールブリッジ＆統計ワークベンチ v1.2.0',
+            docTitle: '🛡️ DSH カスタムルート・ツールブリッジ＆統計ワークベンチ v1.2.1',
             brandTitle: '🛡️ DSH カスタムルート・ツールブリッジ＆統計ワークベンチ',
             globalSwitchTip: 'プラグイン全体を一括ON/OFF（OFF時は1行目で100%物理パススルー）',
             globalOn: '🟢 マスター：有効',
@@ -333,7 +333,7 @@
             routePausedSummary: '⏸️ ルートブリッジ一時停止 ({total} 件待機中)',
             keepaliveOn: '⚡ 124秒タイムアウト防止SSE保活：ON (stream:true)',
             keepaliveOff: '⏸️ 強制ストリーム保活：OFF',
-            zeroTouchBadge: 'v1.2.0 · 非該当ルート干渉ゼロ · ローカル遮断ゼロ',
+            zeroTouchBadge: 'v1.2.1 · 非該当ルート干渉ゼロ · ローカル遮断ゼロ',
             brandSubTip: '下記の<strong>「有効」なカスタムルートルール</strong>に一致したリクエストのみ、非破壊的なツールSchemaマージ・上流 <code>stream: true</code> 強制（124秒タイムアウト回避）・選択的展開を実行します。Vertex直結やローカル <code>:8317</code>、OpenAI、DeepSeek 等の通常チャネルは<strong>1行目で100%物理バイパス</strong>され、ローカルでの回数制限ブロックも一切行いません。',
             btnRefresh: '🔄 更新',
             btnResetConfig: '↺ 既定値に戻す',

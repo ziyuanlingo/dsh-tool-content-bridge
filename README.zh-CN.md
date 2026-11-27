@@ -4,10 +4,10 @@
 
 **面向 DeepSeek Harness (DSH) 的自定义路由选择性工具流式桥接、抗 124 秒超时 SSE 保活升流与纯粹用量统计插件**
 
-[![Version](https://img.shields.io/badge/Version-v1.2.0-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-tool-content-bridge/releases/tag/v1.2.0)
+[![Version](https://img.shields.io/badge/Version-v1.2.1-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-tool-content-bridge/releases/tag/v1.2.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933.svg)](https://nodejs.org/)
-[![Tests](https://img.shields.io/badge/Tests-9%2F9%20Passing-2fb37d.svg)](#开发与单元测试)
+[![Tests](https://img.shields.io/badge/Tests-10%2F10%20Passing-2fb37d.svg)](#开发与单元测试)
 
 ---
 
@@ -17,11 +17,11 @@
 1. **后置正文清空与思考块拦截**：部分严苛反代网关会在生成结束后置清空普通文本正文或剥离原生思考块，而结构化工具调用（`tool_calls`）参数则可完整穿透；
 2. **Cloudflare 124 秒网关超时（`HTTP 524`）**：当后台填表或批处理任务以非流式 `stream: false` 请求时，若模型深度思考或生成大型工具 JSON 超过约 100–124 秒无字节返回，连接即会被边缘网关直接掐断。
 
-**`dsh-tool-content-bridge` (`v1.2.0`)** 在**对普通渠道 100% 零触碰**的前提下优雅解决上述两大难题：提供**插件总开关**、**无硬编码的自定义路由命中规则列表**、**强制上游 `stream: true` 心跳保活与 `stream: false` 自动 JSON 聚合**、**零本地拦截的纯粹次数/Token 统计看板**，以及支持 **`EN | 中文 | 日本語` 实时切换的可视化工作台**。
+**`dsh-tool-content-bridge` (`v1.2.1`)** 在**对普通渠道 100% 零触碰**的前提下优雅解决上述两大难题：提供**插件总开关**、**无硬编码的自定义路由命中规则列表**、**强制上游 `stream: true` 心跳保活与 `stream: false` 自动 JSON 聚合**、**多轮工具循环历史残余思考无痕剥离**、**零本地拦截的纯粹次数/Token 统计看板**，以及支持 **`EN | 中文 | 日本語` 实时切换的可视化工作台**。
 
 ---
 
-## 核心特性 (`v1.2.0`)
+## 核心特性 (`v1.2.1`)
 
 ### 1. 🧭 插件总开关 + 零硬编码自定义路由规则（未命中渠道 0 干扰）
 - **第一行物理直通（Line-1 Bypass）**：当插件总开关（`enabled`）关闭，或外发请求未命中任何「已启用」的自定义路由规则（`routeRules`）时，拦截器在第一行直接执行 `Reflect.apply(baseFetch)` 原样放行——**绝不读取 `Request` 请求体、绝不包装 `Response` 响应流**。
@@ -37,6 +37,7 @@
 - **流式分片与单帧整包双兼容解码**：内置 `present_thought`、`present_response`、`output_story`、`izumi_content` 白名单工具，无论是逐字节流式分片（含跨分片 `\n`、`\"`、`\\uXXXX`、UTF-16 代理对转义）还是单帧整包大 JSON，均零缓冲还原为正文与思考块（支持 `<thinking>`、`<details>`、原生 `reasoning_content`、自定义 XML 标签或纯文本段落）。
 - **同轮混合调用无损重排**：当模型在同一轮同时调用 `present_thought` 与 `write_file` / `bash` 时，前置桥接工具被拆入正文并从 `tool_calls` 剥离，剩余真实工具自动重排为连续下标 `index: 0, 1, ...`，保障 Agent 工具执行循环零中断。
 - **OpenAI + Gemini 原生双协议支持**：同时兼容 OpenAI Chat Completions（`SSE` / `JSON`）与 Gemini Native（`generateContent` / `streamGenerateContent`，含 `partialArgs` 与同轮混合调用 `thoughtSignature` 签名迁移）。
+- **多步工具循环卡 CoT 历史净化（`stabilizeMultiTurnCotSuppression`）**：当命中路由且请求携带显式卡原生思考锚点（`<thought>Complete.` 或 `silently thinking token budget: NONE`）时，自动剥离历史 `assistant` 消息中残留的 `reasoning_content` / `reasoning` / `reasoning_details` 字段，斩断多步 `tool_result` 循环中的原生思考滚雪球传染（普通原生思考模式 100% 零触碰）。
 
 ### 4. 📊 纯粹请求次数与 Token 统计看板 + 真实上游 `429` 换号提醒
 - **本地零阻断累计统计**：在 `usage-stats.json` 中纯粹统计 `4c`（Carbon）、`4a`（Argon）、`other` 模型请求次数以及输入/输出/总 Token 用量（针对逐帧累计 `usage` 自动采用最新帧覆盖防重复计数），**绝不在本地提前拦截或限制任何请求**。
@@ -122,7 +123,7 @@ sk-your-api-key-here
 # 全模块静态语法检查
 npm run check
 
-# 运行完整 9 项自动化单元测试与端到端演练套件
+# 运行完整 10 项自动化单元测试与端到端演练套件
 npm test
 ```
 

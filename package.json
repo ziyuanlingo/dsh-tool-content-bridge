@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-content-bridge",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "Custom-route selective tool-call streaming bridge, anti-124s SSE keepalive upgrader, and pure request/token telemetry for DeepSeek Harness (DSH): global switch + per-route rules (0% touch on unmatched channels), forces upstream stream:true to defeat 124s gateway timeouts, selectively unpacks whitelisted tools while preserving real workbench tools, with trilingual EN/ZH/JA Web UI.",
   "keywords": [
