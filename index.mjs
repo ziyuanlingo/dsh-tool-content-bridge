@@ -9,7 +9,6 @@ import {
     BRIDGE_CONFIG_SCHEMA_VERSION,
     DEFAULT_BRIDGE_CONFIG,
     DEFAULT_BRIDGE_TOOLS,
-    DEFAULT_URL_PATTERNS,
     StreamingBridgeJsonUnpacker,
     OpenAIStreamBridgeProcessor,
     GeminiStreamBridgeProcessor,
@@ -33,55 +32,75 @@ import {
 } from './lib/stream-unpacker.mjs';
 
 import {
-    DEFAULT_PG_QUOTA_SETTINGS,
-    DEFAULT_PG_URL_PATTERNS,
-    NON_PG_BYPASS_HOSTS,
-    NON_PG_LOCAL_PORTS,
-    PG_CLOUD_INTERNAL_HOST,
-    PgQuotaLedger,
-    buildLowQuotaTailText,
+    DEFAULT_ROUTE_RULES,
+    UPSTREAM_QUOTA_NOTICE_HEADLINE,
+    UsageStatsStore,
+    VALID_ROUTE_MATCH_TYPES,
     buildPgRelayUpstreamUrl,
     buildQuotaExhaustedNoticeText,
+    buildRewrittenUpstreamUrl,
+    buildUpstreamQuotaNoticeText,
+    classifyModelBucket,
     classifyPgModelBucket,
     createSyntheticAssistantNoticeResponse,
-    evaluateAccountQuota,
-    fingerprintApiKey,
+    extractCleanUpstreamErrorSummary,
     formatCompactTokens,
-    getLocalDayKey,
+    inferRouteMatchType,
     isUpstreamQuotaExhaustedError,
     maskApiKey,
-    normalizePgQuotaSettings,
+    matchSingleRouteRule,
     normalizeRelayBaseUrl,
+    normalizeRouteRule,
+    normalizeRouteRules,
     parsePgRelayText,
     readPgRelayCredentials,
+    resolveCustomRouteDecision,
     resolvePgRouteDecision,
-    writePgRelayCredentials,
 } from './lib/pg-relay.mjs';
 
 export const name = 'tool-content-bridge';
 export const inject = ['webServer'];
 
-export const PLUGIN_VERSION = '1.1.0';
+export const PLUGIN_VERSION = '1.2.0';
 export const BASE_PATH = '/tool-content-bridge';
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const FETCH_BRIDGE_SYM = Symbol.for('dsh-tool-content-bridge.fetch-wrapper');
 const MAX_BODY_BYTES = 24 * 1024 * 1024;
 
+/**
+ * Extend Node/undici global fetch dispatcher headersTimeout & bodyTimeout to 15 minutes (900,000 ms)
+ * so 200+ second long-generation streams are never prematurely aborted client-side.
+ */
 async function ensureLongUndiciTimeouts(timeoutMs = 900_000) {
     try {
-        const sym = Symbol.for('undici.globalDispatcher.1');
-        if (!globalThis[sym] && typeof globalThis.fetch === 'function') {
+        const defaultSym = Symbol.for('undici.globalDispatcher.1');
+        if (!globalThis[defaultSym] && typeof globalThis.fetch === 'function') {
             await globalThis.fetch('data:text/plain,').catch(() => {});
         }
-        const cur = globalThis[sym];
-        if (cur?.constructor) {
-            const optSym = Object.getOwnPropertySymbols(cur).find(s => s.description === 'options');
-            const curOpts = optSym ? cur[optSym] : null;
-            if (!curOpts || (curOpts.headersTimeout ?? 300_000) < timeoutMs || (curOpts.bodyTimeout ?? 300_000) < timeoutMs) {
-                globalThis[sym] = new cur.constructor({ headersTimeout: timeoutMs, bodyTimeout: timeoutMs });
+        const candidateSymbols = new Set([
+            defaultSym,
+            ...Object.getOwnPropertySymbols(globalThis).filter(s =>
+                String(s.description || '').includes('undici.globalDispatcher')
+            ),
+        ]);
+        for (const sym of candidateSymbols) {
+            const cur = globalThis[sym];
+            if (cur?.constructor) {
+                const optSym = Object.getOwnPropertySymbols(cur).find(s => s.description === 'options');
+                const curOpts = optSym ? cur[optSym] : null;
+                if (
+                    !curOpts ||
+                    (curOpts.headersTimeout ?? 300_000) < timeoutMs ||
+                    (curOpts.bodyTimeout ?? 300_000) < timeoutMs
+                ) {
+                    globalThis[sym] = new cur.constructor({
+                        headersTimeout: timeoutMs,
+                        bodyTimeout: timeoutMs,
+                    });
+                }
             }
         }
-    } catch { /* best-effort undici idle timeout extension for >124s PG thinking streams */ }
+    } catch { /* best-effort undici idle timeout extension */ }
 }
 
 function parseTargetUrl(input) {
@@ -158,7 +177,7 @@ function buildRewrittenInit(input, init, newBodyString, extraHeaders = {}) {
             headers.set(hk, String(hv));
         }
     }
-    const rebuilt = {
+    return {
         ...(isReq ? {
             method: input.method,
             signal: input.signal,
@@ -168,57 +187,55 @@ function buildRewrittenInit(input, init, newBodyString, extraHeaders = {}) {
         headers,
         ...(newBodyString !== undefined ? { body: newBodyString } : {}),
     };
-    return rebuilt;
 }
 
-function sanitizeRelaySummary(relayInfo) {
-    if (!relayInfo) {
+function inspectRouteRuleStatus(rule) {
+    const hasKeyFile = typeof rule?.keyFilePath === 'string' && rule.keyFilePath.trim().length > 0;
+    if (!hasKeyFile) {
         return {
-            configured: false,
-            exists: false,
-            valid: false,
-            fileLabel: '(未配置)',
-            error: '未配置外部密钥文件',
-            baseUrl: '',
-            host: '',
-            keyFingerprint: 'unconfigured',
-            maskedKey: '(未配置)',
+            ruleId: rule.id,
+            hasKeyFile: false,
+            valid: true,
+            fileLabel: null,
+            resolvedBaseUrl: rule.rewriteBaseUrl || '',
+            maskedKey: null,
+            error: null,
         };
     }
+    const relay = readPgRelayCredentials(rule.keyFilePath);
     return {
-        configured: Boolean(relayInfo.configured),
-        exists: Boolean(relayInfo.exists),
-        valid: Boolean(relayInfo.valid),
-        fileLabel: relayInfo.fileLabel || 'pg-relay-key.txt',
-        error: relayInfo.error || null,
-        baseUrl: relayInfo.baseUrl || '',
-        host: relayInfo.host || '',
-        keyFingerprint: relayInfo.keyFingerprint || 'empty',
-        maskedKey: relayInfo.maskedKey || '(未配置)',
+        ruleId: rule.id,
+        hasKeyFile: true,
+        valid: Boolean(relay.valid),
+        fileLabel: relay.fileLabel || 'relay-key.txt',
+        resolvedBaseUrl: rule.rewriteBaseUrl || relay.baseUrl || '',
+        maskedKey: relay.maskedKey || '(not configured)',
+        error: relay.error || null,
     };
 }
 
 /**
- * Create a standalone fetch interceptor around any `baseFetch` implementation.
- * Supports:
- * 1. Strict `pg_only` physical bypass (zero body reads or stream wrapping on non-PG channels!)
- * 2. Dynamic hot-read of `pg-relay-key.txt` (`pg-cloud.dsh.internal` -> `<relayBaseUrl>/v1/...` + Bearer `<relayKey>`)
- * 3. Force upstream `stream: true` anti-124s timeout + automatic `stream: false` JSON aggregation
- * 4. Per-account SHA-256 daily quota ledger (`4c: 150` / `4a: 150` / `Token: 20M`) & in-chat switch notice
+ * Create a standalone fetch interceptor around any `baseFetch` implementation (v1.2.0):
+ * 1. Global plugin switch (`config.enabled === false` -> line-1 zero-touch physical passthrough!)
+ * 2. Flexible custom `routeRules` matching (`substring` | `host` | `port` | `regex`):
+ *    unmatched ordinary channels (`vertex-direct`, `:8317`, official endpoints, etc.) take line-1 physical bypass!
+ * 3. Optional per-rule `rewriteBaseUrl` & read-only hot-read `keyFilePath`
+ * 4. Force upstream `stream: true` anti-124s keepalive + automatic `stream: false` JSON aggregation
+ * 5. Pure request & token usage statistics (ZERO local blocking!) + notice ONLY on genuine upstream 429 / quota errors!
  */
 export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEvent = null) {
     const opts = typeof optionsOrOnEvent === 'function'
         ? { onEvent: optionsOrOnEvent }
         : (optionsOrOnEvent ?? {});
     const onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : null;
-    const getLedger = typeof opts.getLedger === 'function' ? opts.getLedger : () => opts.ledger ?? null;
-    const getKeyFilePath = typeof opts.getKeyFilePath === 'function'
-        ? opts.getKeyFilePath
-        : () => opts.keyFilePath ?? '';
+    const getStatsStore = typeof opts.getStatsStore === 'function'
+        ? opts.getStatsStore
+        : () => opts.statsStore ?? null;
 
     return async function bridgedFetch(input, init) {
         const config = typeof getConfig === 'function' ? getConfig() : DEFAULT_BRIDGE_CONFIG;
-        if (!config || config.mode === 'off') {
+        // 1. Global plugin toggle: 100% physical bypass on line 1 when disabled!
+        if (!config || config.enabled === false) {
             return Reflect.apply(baseFetch, this, [input, init]);
         }
 
@@ -227,7 +244,7 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
             return Reflect.apply(baseFetch, this, [input, init]);
         }
 
-        // Skip DSH local UI management APIs immediately
+        // Skip DSH local UI management routes immediately
         if (
             urlObj.pathname.startsWith(BASE_PATH) ||
             urlObj.pathname.startsWith('/session-manager') ||
@@ -237,17 +254,9 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
             return Reflect.apply(baseFetch, this, [input, init]);
         }
 
-        const effectiveKeyFile = (config.keyFilePath && config.keyFilePath.trim()) || getKeyFilePath() || '';
-        const relayInfo = effectiveKeyFile ? readPgRelayCredentials(effectiveKeyFile) : null;
-        const pgDecision = resolvePgRouteDecision(urlObj, config, relayInfo);
-
-        // =========================================================================
-        // 1. STRICT PG PHYSICAL ISOLATION (`pg_only` default mode):
-        //    Ordinary Vertex (`vertex-direct.dsh.internal`), `:4781`, `:8317`,
-        //    `googleapis.com`, `api.deepseek.com`, etc. take 100% zero-touch bypass
-        //    right here on line 1 BEFORE reading body or touching response streams!
-        // =========================================================================
-        if ((config.mode ?? 'pg_only') === 'pg_only' && !pgDecision.isPgTarget) {
+        // 2. Custom route rule evaluation: 100% physical bypass on line 1 when no enabled rule matches!
+        const routeDecision = resolveCustomRouteDecision(urlObj, config);
+        if (!routeDecision.matched) {
             return Reflect.apply(baseFetch, this, [input, init]);
         }
 
@@ -256,22 +265,24 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
             (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
         ).toUpperCase();
 
-        // Support GET /v1/models on `pg-cloud.dsh.internal` via hot-read pg-relay-key.txt
+        // Support GET /v1/models on rewritten custom routes (e.g. `pg-cloud.dsh.internal` -> relay BaseURL)
         if (method !== 'POST') {
-            if (pgDecision.rewriteToRelay && urlObj.hostname.toLowerCase() === PG_CLOUD_INTERNAL_HOST) {
-                if (!relayInfo?.valid) {
+            if (routeDecision.needsRewrite) {
+                if (routeDecision.hasKeyFile && !routeDecision.relayInfo?.valid) {
                     return new Response(JSON.stringify({
                         error: {
-                            message: relayInfo?.error || 'PG 云反代密钥文件尚未配置或格式有误',
-                            type: 'pg_relay_config_error',
+                            message: routeDecision.relayInfo?.error || 'External credential file bound to this route is invalid or unavailable.',
+                            type: 'route_credential_file_error',
                         },
                     }), { status: 503, headers: { 'content-type': 'application/json; charset=utf-8' } });
                 }
-                const targetUrl = buildPgRelayUpstreamUrl(urlObj, relayInfo);
-                const getInit = buildRewrittenInit(input, init, undefined, {
-                    authorization: `Bearer ${relayInfo.apiKey}`,
-                });
-                return Reflect.apply(baseFetch, this, [targetUrl, getInit]);
+                if (routeDecision.targetBaseUrl) {
+                    const targetUrl = buildRewrittenUpstreamUrl(urlObj, routeDecision.targetBaseUrl);
+                    const getInit = buildRewrittenInit(input, init, undefined, {
+                        ...(routeDecision.bearerApiKey ? { authorization: `Bearer ${routeDecision.bearerApiKey}` } : {}),
+                    });
+                    return Reflect.apply(baseFetch, this, [targetUrl, getInit]);
+                }
             }
             return Reflect.apply(baseFetch, this, [input, init]);
         }
@@ -292,87 +303,44 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
             return Reflect.apply(baseFetch, this, [input, init]);
         }
 
-        const prep = inspectAndPrepareRequest(normalized.urlString, parsedPayload, config, relayInfo);
+        const prep = inspectAndPrepareRequest(normalized.urlString, parsedPayload, config, routeDecision);
         if (!prep.protocol || prep.bypassed) {
             return Reflect.apply(baseFetch, this, [input, init]);
         }
 
         const startedAt = Date.now();
-        const ledger = getLedger();
-        const reqModel = typeof parsedPayload.model === 'string' ? parsedPayload.model : 'pg-cloud';
+        const statsStore = getStatsStore();
+        const reqModel = typeof parsedPayload.model === 'string' ? parsedPayload.model : 'custom-route';
+        const matchedRule = routeDecision.rule;
 
-        // If routing through PG Cloud Relay (`pg-cloud.dsh.internal` or `pg-relay-key.txt` host), verify credentials & daily quota
-        if (pgDecision.rewriteToRelay) {
-            if (!relayInfo?.valid) {
-                const errNotice = [
-                    `### ⚠️ ☁️ PG 云反代密钥文件未就绪`,
-                    ``,
-                    `无法读取有效的云反代凭证（原因：**${relayInfo?.error || '未配置密钥文件路径'}**）。`,
-                    `请检查密钥文件（第 1 行填写反代地址如 \`https://...\`，第 2 行填写 API Key），或在侧边栏 **「🛡️ PG桥接台」** 顶部直接粘贴账号保存后再试。`,
-                ].join('\n');
-                return createSyntheticAssistantNoticeResponse({
-                    noticeText: errNotice,
-                    protocol: prep.protocol,
-                    stream: prep.downstreamWantsStream,
-                    model: reqModel,
-                });
-            }
-
-            if (pgDecision.trackCloudQuota && ledger && config.pgQuota?.enforceLimit !== false) {
-                const curEntry = ledger.getOrCreateEntry(relayInfo);
-                const preQuota = evaluateAccountQuota(curEntry, config.pgQuota);
-                if (preQuota.exhausted) {
-                    const noticeText = buildQuotaExhaustedNoticeText({
-                        relayInfo,
-                        quotaStatus: preQuota,
-                        fileLabel: relayInfo.fileLabel || 'pg-relay-key.txt',
-                    });
-                    onEvent?.({
-                        at: new Date().toISOString(),
-                        protocol: prep.protocol,
-                        host: relayInfo.host || urlObj.host,
-                        path: urlObj.pathname,
-                        model: reqModel,
-                        keyFingerprint: relayInfo.keyFingerprint,
-                        reason: 'quota-exhausted-blocked',
-                        activeInject: false,
-                        upgradedToStream: false,
-                        injectedTools: [],
-                        bridgedCalls: 0,
-                        preservedRealCalls: 0,
-                        bridgedTools: [],
-                        realTools: [],
-                        tokensUsed: 0,
-                        status: 429,
-                        latencyMs: Date.now() - startedAt,
-                    });
-                    if (config.pgQuota?.friendlyChatNoticeOnExhausted !== false) {
-                        return createSyntheticAssistantNoticeResponse({
-                            noticeText,
-                            protocol: prep.protocol,
-                            stream: prep.downstreamWantsStream,
-                            model: reqModel,
-                        });
-                    }
-                    return new Response(JSON.stringify({
-                        error: {
-                            code: 'pg_daily_quota_exhausted',
-                            message: noticeText,
-                        },
-                    }), { status: 429, headers: { 'content-type': 'application/json; charset=utf-8' } });
-                }
-            }
+        // Verify external credential file ONLY if the matched route rule explicitly requires `keyFilePath`
+        if (routeDecision.hasKeyFile && !routeDecision.relayInfo?.valid) {
+            const errNotice = [
+                `### ⚠️ Route External Credential File Not Ready`,
+                ``,
+                `The matched custom route rule **${matchedRule?.name || matchedRule?.pattern}** could not read its bound credential file (\`${routeDecision.relayInfo?.error || 'invalid file'}\`).`,
+                `Please ensure Line 1 contains your relay BaseURL (\`https://...\`) and Line 2 contains your API Key, then retry.`,
+            ].join('\n');
+            return createSyntheticAssistantNoticeResponse({
+                noticeText: errNotice,
+                protocol: prep.protocol,
+                stream: prep.downstreamWantsStream,
+                model: reqModel,
+                upstreamStatus: 503,
+            });
         }
 
-        if (!prep.activeInject && !prep.activeUnpack && !prep.changed && !pgDecision.rewriteToRelay) {
+        if (!prep.activeInject && !prep.activeUnpack && !prep.changed && !routeDecision.needsRewrite) {
             return Reflect.apply(baseFetch, this, [input, init]);
         }
 
         let forwardUrl = normalized.urlString;
         const extraHeaders = {};
-        if (pgDecision.rewriteToRelay && relayInfo?.valid) {
-            forwardUrl = buildPgRelayUpstreamUrl(urlObj, relayInfo);
-            extraHeaders.authorization = `Bearer ${relayInfo.apiKey}`;
+        if (routeDecision.targetBaseUrl) {
+            forwardUrl = buildRewrittenUpstreamUrl(urlObj, routeDecision.targetBaseUrl);
+        }
+        if (routeDecision.bearerApiKey) {
+            extraHeaders.authorization = `Bearer ${routeDecision.bearerApiKey}`;
         }
         if (prep.upgradedToStream) {
             extraHeaders.accept = 'text/event-stream';
@@ -380,7 +348,7 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
 
         let forwardInput = input;
         let forwardInit = init;
-        if (prep.changed || pgDecision.rewriteToRelay || Object.keys(extraHeaders).length > 0) {
+        if (prep.changed || routeDecision.targetBaseUrl || Object.keys(extraHeaders).length > 0) {
             const rewrittenBody = prep.changed ? JSON.stringify(prep.payload) : normalized.bodyText;
             forwardInput = forwardUrl;
             forwardInit = buildRewrittenInit(input, init, rewrittenBody, extraHeaders);
@@ -388,24 +356,28 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
 
         const upstreamResp = await Reflect.apply(baseFetch, this, [forwardInput, forwardInit]);
 
-        // Handle upstream 429 / 403 / quota-exhausted responses cleanly
-        if (!upstreamResp.ok && pgDecision.trackCloudQuota && ledger && relayInfo?.valid) {
+        // ONLY when upstream genuinely returns HTTP 429 / quota-exhausted error:
+        // update Web status bar alert and display a non-destructive key-rotation hint!
+        if (!upstreamResp.ok) {
             let errBodyText = '';
             try { errBodyText = await upstreamResp.clone().text(); } catch { /* ignore */ }
             if (isUpstreamQuotaExhaustedError(upstreamResp.status, errBodyText)) {
-                const markedEntry = ledger.markUpstreamExhausted({
-                    relayInfo,
-                    status: upstreamResp.status,
-                    errorDetail: errBodyText,
-                });
-                const exhaustedStatus = evaluateAccountQuota(markedEntry, config.pgQuota);
+                const snapAfterErr = statsStore
+                    ? statsStore.recordUpstreamQuotaError({
+                        status: upstreamResp.status,
+                        errorDetail: errBodyText,
+                        model: reqModel,
+                        routeName: matchedRule?.name || matchedRule?.pattern || urlObj.host,
+                    })
+                    : null;
+
                 onEvent?.({
                     at: new Date().toISOString(),
                     protocol: prep.protocol,
-                    host: relayInfo.host || urlObj.host,
+                    host: routeDecision.targetHost || urlObj.host,
                     path: urlObj.pathname,
+                    routeName: matchedRule?.name || matchedRule?.pattern || null,
                     model: reqModel,
-                    keyFingerprint: relayInfo.keyFingerprint,
                     reason: `upstream-quota-${upstreamResp.status}`,
                     activeInject: prep.activeInject,
                     upgradedToStream: prep.upgradedToStream,
@@ -414,24 +386,43 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
                     preservedRealCalls: 0,
                     bridgedTools: [],
                     realTools: [],
+                    promptTokens: 0,
+                    completionTokens: 0,
                     tokensUsed: 0,
                     status: upstreamResp.status,
                     latencyMs: Date.now() - startedAt,
                 });
-                if (config.pgQuota?.friendlyChatNoticeOnExhausted !== false) {
-                    const noticeText = buildQuotaExhaustedNoticeText({
-                        relayInfo,
-                        quotaStatus: exhaustedStatus,
-                        fileLabel: relayInfo.fileLabel || 'pg-relay-key.txt',
-                        extraReason: `上游云反代返回 HTTP ${upstreamResp.status}（配额耗尽或触发风控限流）`,
-                    });
+
+                const noticeText = buildUpstreamQuotaNoticeText({
+                    status: upstreamResp.status,
+                    errorDetail: errBodyText,
+                    statsSnapshot: snapAfterErr,
+                    routeName: matchedRule?.name || matchedRule?.pattern || urlObj.host,
+                });
+
+                if (config.friendlyChatNoticeOnQuotaError !== false) {
                     return createSyntheticAssistantNoticeResponse({
                         noticeText,
                         protocol: prep.protocol,
                         stream: prep.downstreamWantsStream,
                         model: reqModel,
+                        upstreamStatus: upstreamResp.status,
                     });
                 }
+
+                return new Response(JSON.stringify({
+                    error: {
+                        code: 'upstream_quota_exhausted',
+                        status: upstreamResp.status,
+                        message: `${UPSTREAM_QUOTA_NOTICE_HEADLINE} (${extractCleanUpstreamErrorSummary(errBodyText, upstreamResp.status)})`,
+                    },
+                }), {
+                    status: upstreamResp.status,
+                    headers: {
+                        'content-type': 'application/json; charset=utf-8',
+                        'x-dsh-upstream-quota-alert': '1',
+                    },
+                });
             }
         }
 
@@ -439,10 +430,10 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
             onEvent?.({
                 at: new Date().toISOString(),
                 protocol: prep.protocol,
-                host: (pgDecision.rewriteToRelay && relayInfo?.host) ? relayInfo.host : urlObj.host,
+                host: routeDecision.targetHost || urlObj.host,
                 path: urlObj.pathname,
+                routeName: matchedRule?.name || matchedRule?.pattern || null,
                 model: reqModel,
-                keyFingerprint: relayInfo?.keyFingerprint || null,
                 reason: prep.reason,
                 activeInject: prep.activeInject,
                 upgradedToStream: prep.upgradedToStream,
@@ -451,6 +442,8 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
                 preservedRealCalls: 0,
                 bridgedTools: [],
                 realTools: [],
+                promptTokens: 0,
+                completionTokens: 0,
                 tokensUsed: 0,
                 status: upstreamResp?.status ?? 0,
                 latencyMs: Date.now() - startedAt,
@@ -459,50 +452,45 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
         }
 
         const aggregateStreamToJson = Boolean(prep.upgradedToStream && !prep.downstreamWantsStream);
+        let streamQuotaTriggered = false;
 
         return transformBridgeHttpResponse(
             upstreamResp,
             prep.protocol,
             config,
             (unpackStats) => {
-                let recordedTokens = 0;
-                let tailNotice = null;
+                let recordedPrompt = 0;
+                let recordedCompletion = 0;
+                let recordedTotal = 0;
 
-                if (upstreamResp.ok && pgDecision.trackCloudQuota && ledger && relayInfo?.valid) {
+                if (upstreamResp.ok && !streamQuotaTriggered && statsStore) {
                     const estFallback = Math.max(
                         1,
                         Math.ceil((normalized.bodyText.length + (unpackStats.emittedTextChars || 0)) / 3.5)
                     );
-                    const rec = ledger.recordSuccess({
-                        relayInfo,
+                    const rec = statsStore.recordSuccess({
                         model: reqModel,
+                        routeName: matchedRule?.name || matchedRule?.pattern || urlObj.host,
                         usage: unpackStats.latestUsage,
                         estimatedFallbackTokens: estFallback,
                     });
-                    recordedTokens = rec.addedTokens;
-
-                    const postQuota = evaluateAccountQuota(rec.entry, config.pgQuota);
-                    if (postQuota.exhausted) {
-                        tailNotice = `\n\n---\n> 🚨 **PG 云反代配额满额提醒**（账号 \`#${relayInfo.keyFingerprint}\`）：本次回复完成后今日配额已达上限（**4c: ${postQuota.c4Count}/${postQuota.limits.c4Limit}** · **4a: ${postQuota.a4Count}/${postQuota.limits.a4Limit}** · **Token: ${formatCompactTokens(postQuota.totalTokens)}**）！发下一条消息前请修改保存 \`${relayInfo.fileLabel || 'pg-relay-key.txt'}\` 或在侧边栏「🛡️ PG桥接台」一键换号。`;
-                    } else if (postQuota.nearLimit && config.pgQuota?.appendLowQuotaTail !== false) {
-                        tailNotice = buildLowQuotaTailText({
-                            relayInfo,
-                            quotaStatus: postQuota,
-                            fileLabel: relayInfo.fileLabel || 'pg-relay-key.txt',
-                        });
-                    }
+                    recordedPrompt = rec.promptTokens;
+                    recordedCompletion = rec.completionTokens;
+                    recordedTotal = rec.addedTokens;
                 } else if (unpackStats.latestUsage) {
-                    recordedTokens = Number(unpackStats.latestUsage.total_tokens ?? unpackStats.latestUsage.totalTokenCount ?? 0) || 0;
+                    recordedPrompt = Number(unpackStats.latestUsage.prompt_tokens ?? unpackStats.latestUsage.promptTokenCount ?? 0) || 0;
+                    recordedCompletion = Number(unpackStats.latestUsage.completion_tokens ?? unpackStats.latestUsage.candidatesTokenCount ?? 0) || 0;
+                    recordedTotal = Number(unpackStats.latestUsage.total_tokens ?? unpackStats.latestUsage.totalTokenCount ?? 0) || 0;
                 }
 
                 onEvent?.({
                     at: new Date().toISOString(),
                     protocol: prep.protocol,
-                    host: (pgDecision.rewriteToRelay && relayInfo?.host) ? relayInfo.host : urlObj.host,
+                    host: routeDecision.targetHost || urlObj.host,
                     path: urlObj.pathname,
+                    routeName: matchedRule?.name || matchedRule?.pattern || null,
                     model: reqModel,
-                    keyFingerprint: relayInfo?.keyFingerprint || null,
-                    reason: prep.reason,
+                    reason: streamQuotaTriggered ? 'upstream-stream-quota-429' : prep.reason,
                     activeInject: prep.activeInject,
                     upgradedToStream: prep.upgradedToStream,
                     injectedTools: prep.injectedTools,
@@ -510,28 +498,48 @@ export function createBridgeFetchInterceptor(baseFetch, getConfig, optionsOrOnEv
                     preservedRealCalls: unpackStats.preservedRealCalls,
                     bridgedTools: unpackStats.bridgedTools,
                     realTools: unpackStats.realTools,
-                    tokensUsed: recordedTokens,
-                    status: upstreamResp?.status ?? 0,
+                    promptTokens: recordedPrompt,
+                    completionTokens: recordedCompletion,
+                    tokensUsed: recordedTotal,
+                    status: streamQuotaTriggered ? 429 : (upstreamResp?.status ?? 0),
                     latencyMs: Date.now() - startedAt,
                 });
 
-                return tailNotice;
+                // Never append local quota exhaustion tails on successful replies!
+                return null;
             },
             {
                 aggregateStreamToJson,
                 fallbackModel: reqModel,
+                onStreamQuotaError: ({ status, errorDetail }) => {
+                    streamQuotaTriggered = true;
+                    const snap = statsStore
+                        ? statsStore.recordUpstreamQuotaError({
+                            status,
+                            errorDetail,
+                            model: reqModel,
+                            routeName: matchedRule?.name || matchedRule?.pattern || urlObj.host,
+                        })
+                        : null;
+                    return buildUpstreamQuotaNoticeText({
+                        status,
+                        errorDetail,
+                        statsSnapshot: snap,
+                        routeName: matchedRule?.name || matchedRule?.pattern || urlObj.host,
+                    });
+                },
             }
         );
     };
 }
 
 /**
- * Built-in simulation scenarios for the Live Stream Bridge Sandbox UI & self-tests.
+ * Built-in simulation scenarios for the Live Stream Bridge Sandbox UI & automated tests.
  */
 export const SIMULATION_PRESETS = Object.freeze({
     pure_bridge: {
         id: 'pure_bridge',
-        title: '🌸 场景 A：纯思维链 + 正文流式桥接 (present_response)',
+        title: 'Scenario A: Pure Thought + Content Stream Bridge (present_response)',
         protocol: 'openai',
         stream: true,
         url: 'http://127.0.0.1:18802/v1/chat/completions',
@@ -539,8 +547,8 @@ export const SIMULATION_PRESETS = Object.freeze({
             model: 'pg-gemini-4-argon',
             stream: true,
             messages: [
-                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\n你是严谨高效的全栈架构助手。' },
-                { role: 'user', content: '帮我核对配置并汇报桥接状态' },
+                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\nStructured assistant bridge mode.' },
+                { role: 'user', content: 'Summarize the architecture status.' },
             ],
             tools: [
                 {
@@ -572,7 +580,7 @@ export const SIMULATION_PRESETS = Object.freeze({
                 choices: [{
                     index: 0,
                     delta: {
-                        tool_calls: [{ index: 0, function: { name: 'response', arguments: '{"thought":"1. 检查上游 SSE 通道状态\\n2. 验证增量解码' } }],
+                        tool_calls: [{ index: 0, function: { name: 'response', arguments: '{"thought":"1. Verify custom route isolation\\n2. Stream incremental JSON' } }],
                     },
                     finish_reason: null,
                 }],
@@ -583,7 +591,7 @@ export const SIMULATION_PRESETS = Object.freeze({
                 choices: [{
                     index: 0,
                     delta: {
-                        tool_calls: [{ index: 0, function: { arguments: ' \\"零缓冲\\" 直出","content":"报告：配置核对完毕\\n选择性工具桥接已就绪 \\ud83d\\ude80！"}' } }],
+                        tool_calls: [{ index: 0, function: { arguments: ' fields","content":"Selective tool-to-content bridge is active and ready!\\nAll escape sequences (\\"quoted\\") decoded cleanly \\u2728"}' } }],
                     },
                     finish_reason: null,
                 }],
@@ -597,7 +605,7 @@ export const SIMULATION_PRESETS = Object.freeze({
     },
     real_tool_only: {
         id: 'real_tool_only',
-        title: '🛠️ 场景 B：普通业务工具零误伤 + PG stop->tool_calls 归一化',
+        title: 'Scenario B: Real Workbench Tool Intact + stop->tool_calls Normalization',
         protocol: 'openai',
         stream: true,
         url: 'http://127.0.0.1:18802/v1/chat/completions',
@@ -605,8 +613,8 @@ export const SIMULATION_PRESETS = Object.freeze({
             model: 'pg-gemini-4-argon',
             stream: true,
             messages: [
-                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\n工程辅助系统提示词' },
-                { role: 'user', content: '写入 hello.txt' },
+                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\nEngineering workbench assistant' },
+                { role: 'user', content: 'Write hello.txt' },
             ],
             tools: [
                 {
@@ -641,7 +649,7 @@ export const SIMULATION_PRESETS = Object.freeze({
     },
     mixed_same_turn: {
         id: 'mixed_same_turn',
-        title: '⚡ 场景 C：同轮混合调用！(present_thought 拆入正文 + write_file 无损保留)',
+        title: 'Scenario C: Same-Turn Mixed Call (present_thought unpacked + write_file preserved)',
         protocol: 'openai',
         stream: true,
         url: 'http://127.0.0.1:18802/v1/chat/completions',
@@ -649,8 +657,8 @@ export const SIMULATION_PRESETS = Object.freeze({
             model: 'pg-gemini-4-argon',
             stream: true,
             messages: [
-                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\n三态自适应分步任务模式' },
-                { role: 'user', content: '先做分步规划，再把代码写入 b.txt' },
+                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\nMulti-step engineering mode' },
+                { role: 'user', content: 'Plan steps first, then write b.txt' },
             ],
             tools: [
                 {
@@ -671,7 +679,7 @@ export const SIMULATION_PRESETS = Object.freeze({
                     index: 0,
                     delta: {
                         role: 'assistant',
-                        tool_calls: [{ index: 0, id: 'call_pt_01', type: 'function', function: { name: 'present_thought', arguments: '{"thought":"第 1 步：确认目录结构\\n' } }],
+                        tool_calls: [{ index: 0, id: 'call_pt_01', type: 'function', function: { name: 'present_thought', arguments: '{"thought":"Step 1: Inspect directory layout\\n' } }],
                     },
                     finish_reason: null,
                 }],
@@ -683,7 +691,7 @@ export const SIMULATION_PRESETS = Object.freeze({
                     index: 0,
                     delta: {
                         tool_calls: [
-                            { index: 0, function: { arguments: '第 2 步：调用 write_file 落盘 b.txt"}' } },
+                            { index: 0, function: { arguments: 'Step 2: Invoke write_file to persist b.txt"}' } },
                             { index: 1, id: 'call_wf_02', type: 'function', function: { name: 'write_file', arguments: '{"path":"b.txt","content":"export const ok = true;"}' } },
                         ],
                     },
@@ -699,16 +707,16 @@ export const SIMULATION_PRESETS = Object.freeze({
     },
     pg_keepalive_nonstream: {
         id: 'pg_keepalive_nonstream',
-        title: '☁️ 场景 E：PG 防 124s 超时 (stream:false 强制升流心跳保活 + 整包拆包聚合)',
+        title: 'Scenario E: Anti-124s Timeout (stream:false -> stream:true Keepalive + JSON Aggregation)',
         protocol: 'openai',
-        stream: true, // Upstream returns SSE keepalive stream because plugin upgraded stream:false -> stream:true!
+        stream: true,
         url: 'http://127.0.0.1:18802/v1/chat/completions',
         requestPayload: {
-            model: '假流式-pg-gemini-4-carbon',
-            stream: false, // Downstream caller asks for non-streaming JSON!
+            model: 'pseudo-stream-pg-gemini-4-carbon',
+            stream: false,
             messages: [
-                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\nPG 云反代抗 124 秒超时测试' },
-                { role: 'user', content: '执行长耗时填表并写入 summary.json' },
+                { role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\nCloud relay anti-124s timeout test' },
+                { role: 'user', content: 'Run long structured extraction and write summary.json' },
             ],
             tools: [
                 {
@@ -725,19 +733,19 @@ export const SIMULATION_PRESETS = Object.freeze({
             {
                 id: 'chatcmpl-sim-pg124',
                 object: 'chat.completion.chunk',
-                model: '假流式-pg-gemini-4-carbon',
+                model: 'pseudo-stream-pg-gemini-4-carbon',
                 choices: [{ index: 0, delta: {}, finish_reason: null }],
             },
             {
                 id: 'chatcmpl-sim-pg124',
                 object: 'chat.completion.chunk',
-                model: '假流式-pg-gemini-4-carbon',
+                model: 'pseudo-stream-pg-gemini-4-carbon',
                 choices: [{ index: 0, delta: {}, finish_reason: null }],
             },
             {
                 id: 'chatcmpl-sim-pg124',
                 object: 'chat.completion.chunk',
-                model: '假流式-pg-gemini-4-carbon',
+                model: 'pseudo-stream-pg-gemini-4-carbon',
                 choices: [{
                     index: 0,
                     delta: {
@@ -748,7 +756,7 @@ export const SIMULATION_PRESETS = Object.freeze({
                             type: 'function',
                             function: {
                                 name: 'present_thought',
-                                arguments: '{"thought":"已通过每秒 SSE 心跳帧安然度过 135 秒长思考，零 524 超时！"}',
+                                arguments: '{"thought":"Survived 135-second deep reasoning via 1s SSE heartbeat frames with zero 524 gateway timeout!"}',
                             },
                         }],
                     },
@@ -759,7 +767,7 @@ export const SIMULATION_PRESETS = Object.freeze({
             {
                 id: 'chatcmpl-sim-pg124',
                 object: 'chat.completion.chunk',
-                model: '假流式-pg-gemini-4-carbon',
+                model: 'pseudo-stream-pg-gemini-4-carbon',
                 choices: [{
                     index: 0,
                     delta: {
@@ -769,7 +777,7 @@ export const SIMULATION_PRESETS = Object.freeze({
                             type: 'function',
                             function: {
                                 name: 'present_response',
-                                arguments: '{"content":"已完成整包工具拆包并同步写入 summary.json 啦 ✨"}',
+                                arguments: '{"content":"Whole-packet tool calls unpacked and summary.json queued cleanly!"}',
                             },
                         }],
                     },
@@ -780,7 +788,7 @@ export const SIMULATION_PRESETS = Object.freeze({
             {
                 id: 'chatcmpl-sim-pg124',
                 object: 'chat.completion.chunk',
-                model: '假流式-pg-gemini-4-carbon',
+                model: 'pseudo-stream-pg-gemini-4-carbon',
                 choices: [{
                     index: 0,
                     delta: {
@@ -801,7 +809,7 @@ export const SIMULATION_PRESETS = Object.freeze({
             {
                 id: 'chatcmpl-sim-pg124',
                 object: 'chat.completion.chunk',
-                model: '假流式-pg-gemini-4-carbon',
+                model: 'pseudo-stream-pg-gemini-4-carbon',
                 choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
                 usage: { prompt_tokens: 180, completion_tokens: 139, total_tokens: 319 },
             },
@@ -809,16 +817,16 @@ export const SIMULATION_PRESETS = Object.freeze({
     },
     gemini_native_merge: {
         id: 'gemini_native_merge',
-        title: '💎 场景 D：Gemini 原生协议 + 非破坏性工具合并 + 混合调用签名迁移',
+        title: 'Scenario D: Gemini Native Protocol + Non-Destructive Tool Merge + Signature Migration',
         protocol: 'gemini',
         stream: true,
         url: 'http://127.0.0.1:18802/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse',
         requestPayload: {
             systemInstruction: {
-                parts: [{ text: '<!-- DSH_TOOL_BRIDGE:ON -->\nGemini 原生严苛外审通道测试' }],
+                parts: [{ text: '<!-- DSH_TOOL_BRIDGE:ON -->\nGemini native strict gateway bridge test' }],
             },
             contents: [
-                { role: 'user', parts: [{ text: '规划并执行写入 c.txt' }] },
+                { role: 'user', parts: [{ text: 'Plan and write c.txt' }] },
             ],
             tools: [
                 {
@@ -842,7 +850,7 @@ export const SIMULATION_PRESETS = Object.freeze({
                             {
                                 functionCall: {
                                     name: 'present_thought',
-                                    args: { thought: 'Gemini 原生分步思考：准备创建 c.txt ✨' },
+                                    args: { thought: 'Gemini native step-by-step plan: preparing c.txt' },
                                 },
                                 thoughtSignature: 'sig_bridge_verified_001',
                             },
@@ -863,6 +871,7 @@ export const SIMULATION_PRESETS = Object.freeze({
 
 /**
  * Execute an end-to-end simulation through `createBridgeFetchInterceptor` using synthetic SSE chunks.
+ * Automatically mounts an ephemeral in-memory sandbox route rule when `url` is disabled in live `routeRules`.
  */
 export async function runBridgeSimulation(scenarioInput = {}, activeConfig = DEFAULT_BRIDGE_CONFIG) {
     const presetKey = scenarioInput?.presetId && SIMULATION_PRESETS[scenarioInput.presetId]
@@ -878,6 +887,27 @@ export async function runBridgeSimulation(scenarioInput = {}, activeConfig = DEF
     const upstreamChunks = Array.isArray(scenarioInput?.upstreamSseChunks)
         ? scenarioInput.upstreamSseChunks
         : (baseSpec?.upstreamSseChunks ?? SIMULATION_PRESETS.pure_bridge.upstreamSseChunks);
+
+    // Ensure sandbox simulation always exercises the unpacker in-memory without touching external key files
+    const parsedSimUrl = parseTargetUrl(url);
+    const baseNormalized = normalizeBridgeConfig(activeConfig);
+    const sandboxConfig = {
+        ...baseNormalized,
+        enabled: true,
+        routeRules: [
+            ...baseNormalized.routeRules.map(r => ({ ...r, keyFilePath: '', rewriteBaseUrl: '' })),
+            {
+                id: 'sandbox-ephemeral-rule',
+                name: '🧪 Sandbox In-Memory Route',
+                pattern: parsedSimUrl?.host || '127.0.0.1:18802',
+                matchType: 'host',
+                enabled: true,
+                forceUpstreamStream: baseNormalized.forceUpstreamStream !== false,
+                rewriteBaseUrl: '',
+                keyFilePath: '',
+            },
+        ],
+    };
 
     let capturedRequestUrl = '';
     let capturedRequestBody = null;
@@ -917,7 +947,7 @@ export async function runBridgeSimulation(scenarioInput = {}, activeConfig = DEF
         });
     };
 
-    const intercepted = createBridgeFetchInterceptor(mockUpstreamFetch, () => activeConfig, ev => {
+    const intercepted = createBridgeFetchInterceptor(mockUpstreamFetch, () => sandboxConfig, ev => {
         auditEvent = ev;
     });
 
@@ -1038,7 +1068,7 @@ export async function runBridgeSimulation(scenarioInput = {}, activeConfig = DEF
     return {
         ok: true,
         presetId: presetKey,
-        title: baseSpec?.title ?? '自定义实时流式桥接演练',
+        title: baseSpec?.title ?? 'Custom Stream Bridge Simulation',
         capturedRequestUrl,
         upstreamStreamSent: Boolean(capturedRequestBody?.stream),
         downstreamContentType,
@@ -1074,7 +1104,7 @@ async function readJsonReq(req, maxBytes = 2 * 1024 * 1024) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.length;
         if (total > maxBytes) {
-            throw new Error('请求体超出 2MB 限制');
+            throw new Error('Request payload exceeds 2MB limit');
         }
         chunks.push(buf);
     }
@@ -1097,20 +1127,32 @@ function resolveDefaultConfigFile(pluginConfig = {}) {
     return join(home, 'tool-content-bridge', 'config.json');
 }
 
-function resolveDefaultLedgerFile(pluginConfig = {}, configFile = '') {
+function resolveDefaultStatsFile(pluginConfig = {}, configFile = '') {
+    if (typeof pluginConfig.statsFile === 'string' && pluginConfig.statsFile.trim()) {
+        return resolve(pluginConfig.statsFile.trim());
+    }
     if (typeof pluginConfig.ledgerFile === 'string' && pluginConfig.ledgerFile.trim()) {
         return resolve(pluginConfig.ledgerFile.trim());
     }
-    return join(dirname(configFile), 'quota-ledger.json');
+    return join(dirname(configFile), 'usage-stats.json');
 }
 
 export async function apply(ctx, pluginConfig = {}) {
     void ensureLongUndiciTimeouts(900_000);
 
     const configFile = resolveDefaultConfigFile(pluginConfig);
-    const ledgerFile = resolveDefaultLedgerFile(pluginConfig, configFile);
+    const statsFile = resolveDefaultStatsFile(pluginConfig, configFile);
     await mkdir(dirname(configFile), { recursive: true });
-    await mkdir(dirname(ledgerFile), { recursive: true });
+    await mkdir(dirname(statsFile), { recursive: true });
+
+    // One-time seamless migration if `usage-stats.json` doesn't exist yet but legacy `quota-ledger.json` does
+    const legacyLedgerSibling = join(dirname(configFile), 'quota-ledger.json');
+    if (!existsSync(statsFile) && existsSync(legacyLedgerSibling)) {
+        try {
+            const rawLegacy = readFileSync(legacyLedgerSibling, 'utf8');
+            await writeFile(statsFile, rawLegacy, 'utf8');
+        } catch { /* ignore */ }
+    }
 
     const defaultKeyFileFromHost = typeof pluginConfig.keyFilePath === 'string'
         ? pluginConfig.keyFilePath.trim()
@@ -1124,7 +1166,10 @@ export async function apply(ctx, pluginConfig = {}) {
     if (existsSync(configFile)) {
         try {
             const rawLoaded = JSON.parse(readFileSync(configFile, 'utf8'));
-            const wasLegacy = !rawLoaded || !(Number(rawLoaded.schemaVersion) >= BRIDGE_CONFIG_SCHEMA_VERSION);
+            const wasLegacy =
+                !rawLoaded ||
+                Number(rawLoaded.schemaVersion) < BRIDGE_CONFIG_SCHEMA_VERSION ||
+                !Array.isArray(rawLoaded.routeRules);
             currentConfig = migrateLegacyDiskConfig({
                 ...rawLoaded,
                 ...(rawLoaded?.keyFilePath ? {} : (defaultKeyFileFromHost ? { keyFilePath: defaultKeyFileFromHost } : {})),
@@ -1139,16 +1184,10 @@ export async function apply(ctx, pluginConfig = {}) {
         } catch { /* best-effort initial materialization */ }
     }
 
-    const ledger = new PgQuotaLedger(ledgerFile);
-    const resolveEffectiveKeyFile = () => (currentConfig.keyFilePath && currentConfig.keyFilePath.trim()) || defaultKeyFileFromHost || '';
+    const statsStore = new UsageStatsStore(statsFile);
 
     async function persistConfig(nextRaw) {
-        const normalized = normalizeBridgeConfig({
-            ...nextRaw,
-            keyFilePath: (typeof nextRaw?.keyFilePath === 'string' && nextRaw.keyFilePath.trim())
-                ? nextRaw.keyFilePath.trim()
-                : resolveEffectiveKeyFile(),
-        });
+        const normalized = normalizeBridgeConfig(nextRaw);
         await mkdir(dirname(configFile), { recursive: true });
         const tmp = `${configFile}.${randomUUID()}.tmp`;
         await writeFile(tmp, JSON.stringify(normalized, null, 2) + '\n', 'utf8');
@@ -1157,7 +1196,7 @@ export async function apply(ctx, pluginConfig = {}) {
         return currentConfig;
     }
 
-    const stats = {
+    const bridgeStats = {
         inspectedRequests: 0,
         injectedRequests: 0,
         streamUpgradedRequests: 0,
@@ -1168,19 +1207,19 @@ export async function apply(ctx, pluginConfig = {}) {
     const recentEvents = [];
 
     function recordBridgeEvent(ev) {
-        stats.inspectedRequests++;
+        bridgeStats.inspectedRequests++;
         if (ev.activeInject && ev.injectedTools?.length > 0) {
-            stats.injectedRequests++;
+            bridgeStats.injectedRequests++;
         }
         if (ev.upgradedToStream) {
-            stats.streamUpgradedRequests++;
+            bridgeStats.streamUpgradedRequests++;
         }
         if (ev.bridgedCalls > 0) {
-            stats.unpackedResponses++;
-            stats.bridgedToolCalls += ev.bridgedCalls;
+            bridgeStats.unpackedResponses++;
+            bridgeStats.bridgedToolCalls += ev.bridgedCalls;
         }
         if (ev.preservedRealCalls > 0) {
-            stats.preservedRealToolCalls += ev.preservedRealCalls;
+            bridgeStats.preservedRealToolCalls += ev.preservedRealCalls;
         }
         recentEvents.unshift(ev);
         if (recentEvents.length > 40) {
@@ -1189,47 +1228,14 @@ export async function apply(ctx, pluginConfig = {}) {
     }
 
     function buildStateSnapshot() {
-        const keyFile = resolveEffectiveKeyFile();
-        const relayInfo = keyFile ? readPgRelayCredentials(keyFile) : null;
-        const safeRelay = sanitizeRelaySummary(relayInfo);
-        const activeEntry = relayInfo?.valid
-            ? ledger.getOrCreateEntry(relayInfo)
-            : {
-                date: getLocalDayKey(),
-                keyFingerprint: safeRelay.keyFingerprint,
-                maskedKey: safeRelay.maskedKey,
-                baseUrl: safeRelay.baseUrl,
-                c4Count: 0,
-                a4Count: 0,
-                otherCount: 0,
-                totalTokens: 0,
-                upstreamExhausted: false,
-            };
-        const pgQuotaStatus = evaluateAccountQuota(activeEntry, currentConfig.pgQuota);
-        const todayAccounts = ledger.listTodayAccounts().map(item => ({
-            date: item.date,
-            keyFingerprint: item.keyFingerprint,
-            maskedKey: item.maskedKey,
-            baseUrl: item.baseUrl,
-            c4Count: item.c4Count,
-            a4Count: item.a4Count,
-            otherCount: item.otherCount,
-            totalTokens: item.totalTokens,
-            upstreamExhausted: Boolean(item.upstreamExhausted),
-            lastError: item.lastError || null,
-            lastModel: item.lastModel || null,
-            updatedAt: item.updatedAt,
-        }));
-
+        const routeStatuses = (currentConfig.routeRules || []).map(inspectRouteRuleStatus);
         return {
             ok: true,
             version: PLUGIN_VERSION,
-            todayDate: getLocalDayKey(),
-            pgRelay: safeRelay,
-            pgQuotaStatus,
-            todayAccounts,
             config: currentConfig,
-            stats,
+            routeStatuses,
+            usageStats: statsStore.getSnapshot(),
+            stats: bridgeStats,
             recentEvents,
             presets: Object.values(SIMULATION_PRESETS).map(p => ({
                 id: p.id,
@@ -1248,8 +1254,7 @@ export async function apply(ctx, pluginConfig = {}) {
         () => currentConfig,
         {
             onEvent: recordBridgeEvent,
-            getLedger: () => ledger,
-            getKeyFilePath: resolveEffectiveKeyFile,
+            getStatsStore: () => statsStore,
         }
     );
     const wrappedFetch = function dshToolContentBridgeFetch(input, init) {
@@ -1308,65 +1313,35 @@ export async function apply(ctx, pluginConfig = {}) {
             }
 
             if (req.method === 'POST' && subPath === '/api/reset-config') {
+                const preservedRules = defaultKeyFileFromHost
+                    ? migrateLegacyDiskConfig({ keyFilePath: defaultKeyFileFromHost }).routeRules
+                    : DEFAULT_BRIDGE_CONFIG.routeRules;
                 await persistConfig({
                     ...DEFAULT_BRIDGE_CONFIG,
-                    keyFilePath: resolveEffectiveKeyFile(),
+                    routeRules: preservedRules,
                 });
                 return respondJson(res, 200, buildStateSnapshot());
             }
 
-            if (req.method === 'POST' && subPath === '/api/pg-switch-key') {
-                const body = await readJsonReq(req);
-                const targetKeyFile = (typeof body?.keyFilePath === 'string' && body.keyFilePath.trim())
-                    ? body.keyFilePath.trim()
-                    : resolveEffectiveKeyFile();
-                if (!targetKeyFile) {
-                    return respondJson(res, 400, { error: '请先配置外部密钥文件保存路径 (keyFilePath)' });
-                }
-                if (targetKeyFile !== currentConfig.keyFilePath) {
-                    await persistConfig({ ...currentConfig, keyFilePath: targetKeyFile });
-                }
-                const updatedRelay = await writePgRelayCredentials(targetKeyFile, {
-                    rawText: body?.rawText,
-                    baseUrl: body?.baseUrl,
-                    apiKey: body?.apiKey,
-                });
-                ledger.getOrCreateEntry(updatedRelay);
-                await ledger.save();
-                return respondJson(res, 200, {
-                    ...buildStateSnapshot(),
-                    switchedToFingerprint: updatedRelay.keyFingerprint,
-                });
+            if (req.method === 'POST' && subPath === '/api/reset-usage') {
+                await statsStore.resetCounters();
+                return respondJson(res, 200, buildStateSnapshot());
             }
 
-            if (req.method === 'POST' && subPath === '/api/pg-quota-adjust') {
-                const body = await readJsonReq(req);
-                if (body?.pgQuota && isObjectLike(body.pgQuota)) {
-                    await persistConfig({
-                        ...currentConfig,
-                        pgQuota: {
-                            ...currentConfig.pgQuota,
-                            ...body.pgQuota,
-                        },
-                    });
-                }
-                const keyFile = resolveEffectiveKeyFile();
-                const relayInfo = keyFile ? readPgRelayCredentials(keyFile) : null;
-                if (relayInfo?.valid && body?.usagePatch && isObjectLike(body.usagePatch)) {
-                    await ledger.adjustEntry(relayInfo, body.usagePatch);
-                }
+            if (req.method === 'POST' && subPath === '/api/dismiss-alert') {
+                await statsStore.dismissAlert();
                 return respondJson(res, 200, buildStateSnapshot());
             }
 
             if (req.method === 'POST' && subPath === '/api/clear-stats') {
-                stats.inspectedRequests = 0;
-                stats.injectedRequests = 0;
-                stats.streamUpgradedRequests = 0;
-                stats.unpackedResponses = 0;
-                stats.bridgedToolCalls = 0;
-                stats.preservedRealToolCalls = 0;
+                bridgeStats.inspectedRequests = 0;
+                bridgeStats.injectedRequests = 0;
+                bridgeStats.streamUpgradedRequests = 0;
+                bridgeStats.unpackedResponses = 0;
+                bridgeStats.bridgedToolCalls = 0;
+                bridgeStats.preservedRealToolCalls = 0;
                 recentEvents.length = 0;
-                return respondJson(res, 200, { ok: true, stats, recentEvents });
+                return respondJson(res, 200, { ok: true, stats: bridgeStats, recentEvents });
             }
 
             if (req.method === 'POST' && subPath === '/api/simulate') {
@@ -1378,7 +1353,7 @@ export async function apply(ctx, pluginConfig = {}) {
                 return respondJson(res, 200, result);
             }
 
-            return respondJson(res, 404, { error: `未知路由: ${subPath}` });
+            return respondJson(res, 404, { error: `Unknown route: ${subPath}` });
         } catch (err) {
             return respondJson(res, 500, {
                 error: err instanceof Error ? err.message : String(err),
@@ -1396,42 +1371,43 @@ export {
     BRIDGE_CONFIG_SCHEMA_VERSION,
     DEFAULT_BRIDGE_CONFIG,
     DEFAULT_BRIDGE_TOOLS,
-    DEFAULT_URL_PATTERNS,
-    DEFAULT_PG_QUOTA_SETTINGS,
-    DEFAULT_PG_URL_PATTERNS,
-    NON_PG_BYPASS_HOSTS,
-    NON_PG_LOCAL_PORTS,
-    PG_CLOUD_INTERNAL_HOST,
-    PgQuotaLedger,
+    DEFAULT_ROUTE_RULES,
+    UPSTREAM_QUOTA_NOTICE_HEADLINE,
+    UsageStatsStore,
+    VALID_ROUTE_MATCH_TYPES,
     StreamingBridgeJsonUnpacker,
     OpenAIStreamBridgeProcessor,
     GeminiStreamBridgeProcessor,
     aggregateOpenAISseResponseToCompletion,
-    buildLowQuotaTailText,
     buildPgRelayUpstreamUrl,
     buildQuotaExhaustedNoticeText,
+    buildRewrittenUpstreamUrl,
+    buildUpstreamQuotaNoticeText,
+    classifyModelBucket,
     classifyPgModelBucket,
     createSseEventParser,
     createSyntheticAssistantNoticeResponse,
     detectLlmProtocol,
-    evaluateAccountQuota,
     extractBridgeFieldsFromArgs,
-    fingerprintApiKey,
+    extractCleanUpstreamErrorSummary,
     formatCompactTokens,
     formatUnpackedPair,
     getEnabledBridgeToolMap,
-    getLocalDayKey,
+    inferRouteMatchType,
     inspectAndPrepareRequest,
     isUpstreamQuotaExhaustedError,
     maskApiKey,
+    matchSingleRouteRule,
     matchUrlPatterns,
     mergeBridgeToolsIntoPayload,
     migrateLegacyDiskConfig,
     normalizeBridgeConfig,
-    normalizePgQuotaSettings,
     normalizeRelayBaseUrl,
+    normalizeRouteRule,
+    normalizeRouteRules,
     parsePgRelayText,
     readPgRelayCredentials,
+    resolveCustomRouteDecision,
     resolvePgRouteDecision,
     resolveThoughtEnvelope,
     scanAndStripRequestMarkers,
@@ -1439,7 +1415,6 @@ export {
     transformBridgeSseResponse,
     unpackGeminiResponse,
     unpackOpenAICompletion,
-    writePgRelayCredentials,
 };
 
 export default { name, inject, apply };

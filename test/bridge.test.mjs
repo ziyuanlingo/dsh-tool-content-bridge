@@ -1,19 +1,21 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
     DEFAULT_BRIDGE_CONFIG,
-    PgQuotaLedger,
+    DEFAULT_ROUTE_RULES,
+    UsageStatsStore,
     StreamingBridgeJsonUnpacker,
     OpenAIStreamBridgeProcessor,
     GeminiStreamBridgeProcessor,
-    classifyPgModelBucket,
+    classifyModelBucket,
     createBridgeFetchInterceptor,
     createSseEventParser,
     inspectAndPrepareRequest,
+    matchSingleRouteRule,
     mergeBridgeToolsIntoPayload,
     migrateLegacyDiskConfig,
     normalizeBridgeConfig,
@@ -21,7 +23,6 @@ import {
     runBridgeSimulation,
     unpackGeminiResponse,
     unpackOpenAICompletion,
-    writePgRelayCredentials,
 } from '../index.mjs';
 
 function makeChunkedSseResponse(events, sendDone = true, byteStep = 7, includeKeepaliveComment = false) {
@@ -108,7 +109,24 @@ async function consumeOpenAISse(response) {
     };
 }
 
-describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
+function makeConfigWithEnabledPort(port = '18802', overrides = {}) {
+    return normalizeBridgeConfig({
+        ...DEFAULT_BRIDGE_CONFIG,
+        routeRules: [
+            {
+                id: `test-port-${port}`,
+                name: `Test Port :${port}`,
+                pattern: String(port),
+                matchType: 'port',
+                enabled: true,
+                forceUpstreamStream: true,
+            },
+        ],
+        ...overrides,
+    });
+}
+
+describe('dsh-tool-content-bridge v1.2.0 test suite', () => {
     it('1. unpacks pure bridge SSE stream incrementally across split escapes (\\n, \\", \\uXXXX, UTF-16 surrogates) and converts finish_reason to stop', async () => {
         const rawJsonArgs =
             '{"thought":"Step 1: check \\"quote\\"\\nStep 2: unicode \\u6d4b\\u8bd5",' +
@@ -165,7 +183,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
             return makeChunkedSseResponse(sseChunks, true, 5);
         };
 
-        const bridgedFetch = createBridgeFetchInterceptor(mockFetch, () => normalizeBridgeConfig(DEFAULT_BRIDGE_CONFIG));
+        const bridgedFetch = createBridgeFetchInterceptor(mockFetch, () => makeConfigWithEnabledPort('18802'));
         const resp = await bridgedFetch('http://127.0.0.1:18802/v1/chat/completions', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -204,7 +222,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
         assert.equal(p1.contentDelta + p2.contentDelta, '<custom_plan>\nHalfway reasoning before cutoff\n</custom_plan>\n\n');
     });
 
-    it('2. preserves ordinary workbench tools (write_file, bash) 100% intact and normalizes PG finish_reason "stop" -> "tool_calls"', async () => {
+    it('2. preserves ordinary workbench tools (write_file, bash) 100% intact and normalizes finish_reason "stop" -> "tool_calls"', async () => {
         const sseChunks = [
             {
                 id: 'cmpl-real-1',
@@ -232,13 +250,13 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
             {
                 id: 'cmpl-real-1',
                 object: 'chat.completion.chunk',
-                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], // PG quirk: emits "stop" after tool_calls
+                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
             },
         ];
 
         const bridgedFetch = createBridgeFetchInterceptor(
             async () => makeChunkedSseResponse(sseChunks, true),
-            () => normalizeBridgeConfig(DEFAULT_BRIDGE_CONFIG)
+            () => makeConfigWithEnabledPort('18802')
         );
         const resp = await bridgedFetch('http://127.0.0.1:18802/v1/chat/completions', {
             method: 'POST',
@@ -252,7 +270,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
 
         const out = await consumeOpenAISse(resp);
         assert.equal(out.content, '', 'ordinary tool call must produce zero content text');
-        assert.equal(out.finishReason, 'tool_calls', 'PG finish_reason "stop" must normalize to "tool_calls"');
+        assert.equal(out.finishReason, 'tool_calls', 'finish_reason "stop" must normalize to "tool_calls"');
         assert.equal(out.toolCalls.length, 1);
         assert.equal(out.toolCalls[0].index, 0);
         assert.equal(out.toolCalls[0].function.name, 'write_file');
@@ -283,7 +301,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
         assert.equal(stats.preservedRealCalls, 1);
     });
 
-    it('3. selectively strips present_thought into content while re-indexing write_file & bash to contiguous indices in same-turn mixed calls', async () => {
+    it('3. selectively strips present_thought into content while re-indexing write_file & bash to contiguous indices in same-turn mixed calls', () => {
         const proc = new OpenAIStreamBridgeProcessor(normalizeBridgeConfig(DEFAULT_BRIDGE_CONFIG));
         const upstreamChunks = [
             {
@@ -343,7 +361,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
         assert.equal(keptCalls[1].function.name, 'bash');
     });
 
-    it('4. supports Gemini native protocol unpacking (args, partialArgs, thoughtSignature migration) and smart-mode marker merging', async () => {
+    it('4. supports Gemini native protocol unpacking (args, partialArgs, thoughtSignature migration) and custom route marker stripping', () => {
         const geminiPayload = {
             systemInstruction: {
                 parts: [{ text: '<!-- DSH_TOOL_BRIDGE:ON -->\nSystem guidance' }],
@@ -356,21 +374,34 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
             }],
         };
 
+        const customGeminiCfg = normalizeBridgeConfig({
+            ...DEFAULT_BRIDGE_CONFIG,
+            routeRules: [
+                {
+                    id: 'custom-gemini-gw',
+                    name: 'Custom Gemini Gateway',
+                    pattern: 'neutral-gateway.example.com',
+                    matchType: 'host',
+                    enabled: true,
+                },
+            ],
+        });
+
         const prep = inspectAndPrepareRequest(
             'https://neutral-gateway.example.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse',
             geminiPayload,
-            normalizeBridgeConfig({ ...DEFAULT_BRIDGE_CONFIG, mode: 'smart' })
+            customGeminiCfg
         );
         assert.equal(prep.protocol, 'gemini');
         assert.equal(prep.activeInject, true);
-        assert.equal(prep.reason, 'marker-on');
+        assert.ok(prep.reason.includes('route-match+marker-on'));
         assert.ok(!prep.payload.systemInstruction.parts[0].text.includes('DSH_TOOL_BRIDGE:ON'));
         assert.deepEqual(
             prep.payload.tools[0].functionDeclarations.map(d => d.name),
             ['write_file', 'present_thought', 'present_response']
         );
 
-        const dedupMerge = mergeBridgeToolsIntoPayload(prep.payload, 'gemini', normalizeBridgeConfig(DEFAULT_BRIDGE_CONFIG));
+        const dedupMerge = mergeBridgeToolsIntoPayload(prep.payload, 'gemini', customGeminiCfg);
         assert.deepEqual(dedupMerge.injectedTools, []);
 
         const geminiMixedResp = {
@@ -442,7 +473,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
         assert.equal(resA.finalFinishReason, 'stop');
         assert.equal(resA.preservedToolCalls.length, 0);
         assert.equal(resA.markerStrippedCleanly, true);
-        assert.ok(resA.assembledContent.includes('<thinking>') && resA.assembledContent.includes('选择性工具桥接已就绪'));
+        assert.ok(resA.assembledContent.includes('<thinking>') && resA.assembledContent.includes('Selective tool-to-content bridge'));
 
         const resB = await runBridgeSimulation({ presetId: 'real_tool_only' });
         assert.equal(resB.finalFinishReason, 'tool_calls');
@@ -455,7 +486,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
             normalizeBridgeConfig({ thoughtStyle: 'reasoning_content' })
         );
         assert.equal(resC.finalFinishReason, 'tool_calls');
-        assert.ok(resC.assembledReasoning.includes('第 1 步：确认目录结构'));
+        assert.ok(resC.assembledReasoning.includes('Step 1: Inspect directory layout'));
         assert.equal(resC.preservedToolCalls.length, 1);
         assert.equal(resC.preservedToolCalls[0].index, 0);
 
@@ -468,26 +499,34 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
         assert.equal(resE.upstreamStreamSent, true);
         assert.ok(resE.downstreamContentType.includes('application/json'));
         assert.equal(resE.finalFinishReason, 'tool_calls');
-        assert.ok(resE.assembledContent.includes('135 秒长思考') && resE.assembledContent.includes('summary.json'));
+        assert.ok(resE.assembledContent.includes('135-second') && resE.assembledContent.includes('summary.json'));
         assert.equal(resE.preservedToolCalls.length, 1);
         assert.equal(resE.preservedToolCalls[0].function.name, 'write_file');
         assert.equal(resE.auditEvent.tokensUsed, 319);
     });
 
-    it('6. enforces strict pg_only physical isolation: 100% zero-touch bypass on non-PG channels even with <!-- DSH_TOOL_BRIDGE:ON -->', async () => {
-        // Legacy v1.0.0 config without schemaVersion migrates to pg_only automatically
-        const migrated = migrateLegacyDiskConfig({ mode: 'smart', urlPatterns: ['pg-bridge', 'aistudio', ':18802', ':8318'] });
-        assert.equal(migrated.mode, 'pg_only');
-        assert.ok(!migrated.urlPatterns.includes('aistudio'));
-        assert.ok(migrated.urlPatterns.includes('pg-cloud.dsh.internal'));
+    it('6. enforces zero-hardcoded-domain default route rules, global switch bypass, and 100% line-1 zero-touch on unmatched channels', async () => {
+        // Verify clean open-source DEFAULT_ROUTE_RULES: example rules (:18802, your-relay.example.com) disabled by default
+        assert.equal(DEFAULT_ROUTE_RULES.length, 3);
+        const portExample = DEFAULT_ROUTE_RULES.find(r => r.pattern === '18802');
+        const hostExample = DEFAULT_ROUTE_RULES.find(r => r.pattern === 'your-relay.example.com');
+        assert.ok(portExample && portExample.enabled === false, ':18802 example must be disabled by default');
+        assert.ok(hostExample && hostExample.enabled === false, 'your-relay.example.com example must be disabled by default');
 
-        const nonPgUrls = [
+        // Verify legacy config migration (< schemaVersion 3) upgrades cleanly to v3 routeRules
+        const migrated = migrateLegacyDiskConfig({ mode: 'smart', urlPatterns: [':18802'] });
+        assert.equal(migrated.schemaVersion, 3);
+        assert.equal(migrated.enabled, true);
+        assert.ok(Array.isArray(migrated.routeRules) && migrated.routeRules.length >= 2);
+
+        const ordinaryUrls = [
             'https://vertex-direct.dsh.internal/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse',
             'http://127.0.0.1:8317/v1/chat/completions',
+            'http://127.0.0.1:18802/v1/chat/completions', // disabled by default until user enables!
             'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent',
             'https://aiplatform.googleapis.com/v1/projects/demo/locations/global/publishers/google/models/gemini-4-neon:streamGenerateContent',
-            'http://127.0.0.1:4781/v1/chat/completions',
             'https://api.deepseek.com/v1/chat/completions',
+            'https://api.openai.com/v1/chat/completions',
         ];
 
         const upstreamRawResp = new Response('data: {"ok":true}\n\n', {
@@ -507,51 +546,70 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
             () => { auditCount++; }
         );
 
-        for (const url of nonPgUrls) {
+        for (const url of ordinaryUrls) {
             const req = new Request(url, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
                     model: 'gemini-4-argon',
                     stream: false,
-                    messages: [{ role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\nOrdinary Vertex route' }],
+                    messages: [{ role: 'system', content: '<!-- DSH_TOOL_BRIDGE:ON -->\nOrdinary route' }],
                 }),
             });
             const res = await interceptor(req);
             assert.equal(capturedInput, req, `Must forward exact Request object untouched for ${url}`);
-            assert.equal(req.bodyUsed, false, `Must NOT read Request body on non-PG channel ${url}`);
-            assert.equal(res, upstreamRawResp, `Must NOT wrap Response stream on non-PG channel ${url}`);
+            assert.equal(req.bodyUsed, false, `Must NOT read Request body on unmatched channel ${url}`);
+            assert.equal(res, upstreamRawResp, `Must NOT wrap Response stream on unmatched channel ${url}`);
         }
+        assert.equal(auditCount, 0);
+
+        // Global switch `enabled: false` must also bypass matched routes on line 1!
+        const disabledGlobalInterceptor = createBridgeFetchInterceptor(
+            mockBaseFetch,
+            () => makeConfigWithEnabledPort('18802', { enabled: false }),
+            () => { auditCount++; }
+        );
+        const matchedUrlReq = new Request('http://127.0.0.1:18802/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        const globalOffRes = await disabledGlobalInterceptor(matchedUrlReq);
+        assert.equal(matchedUrlReq.bodyUsed, false);
+        assert.equal(globalOffRes, upstreamRawResp);
         assert.equal(auditCount, 0);
     });
 
-    it('7. upgrades stream:false -> upstream stream:true with SSE keepalives on pg-cloud to defeat 124s timeout and aggregates back to JSON', async () => {
-        const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-pg-bridge-up-'));
+    it('7. supports flexible routeRules matching (port/host/substring/regex), read-only hot key file, and stream:false -> stream:true anti-124s JSON aggregation', async () => {
+        assert.equal(matchSingleRouteRule(new URL('http://127.0.0.1:7860/v1/chat/completions'), { pattern: '7860', matchType: 'port', enabled: true }), true);
+        assert.equal(matchSingleRouteRule(new URL('https://sub.relay-node.example.com/v1/chat/completions'), { pattern: '*.relay-node.example.com', matchType: 'host', enabled: true }), true);
+        assert.equal(matchSingleRouteRule(new URL('http://localhost:9000/custom-gw/v1/chat/completions'), { pattern: '/custom-gw/', matchType: 'substring', enabled: true }), true);
+        assert.equal(matchSingleRouteRule(new URL('http://127.0.0.1:8080/v1/chat/completions'), { pattern: '/:(7860|8080)\\//i', matchType: 'regex', enabled: true }), true);
+
+        const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-up-'));
         try {
-            const keyFile = join(tmpDir, 'pg-relay-key.txt');
-            const ledgerFile = join(tmpDir, 'quota-ledger.json');
-            await writePgRelayCredentials(keyFile, {
-                rawText: 'https://pg-relay-node.example.com\nsk-pg-demoKeyForKeepaliveTest1234',
-            });
-            const ledger = new PgQuotaLedger(ledgerFile);
+            const keyFile = join(tmpDir, 'relay-key.txt');
+            const statsFile = join(tmpDir, 'usage-stats.json');
+            const initialFileText = 'https://relay-node.example.com\nsk-relay-demoKeyForKeepaliveTest1234\n';
+            writeFileSync(keyFile, initialFileText, 'utf8');
+            const statsStore = new UsageStatsStore(statsFile);
 
             let capturedUrl = '';
             let capturedHeaders = null;
             let capturedBody = null;
 
-            const mockPgUpstream = async (inp, init) => {
+            const mockRelayUpstream = async (inp, init) => {
                 capturedUrl = String(inp);
                 capturedHeaders = new Headers(init.headers);
                 capturedBody = JSON.parse(init.body);
 
                 const pseudoStreamChunks = [
-                    // 1s pseudo-stream empty delta heartbeats while waiting >124s
-                    { id: 'cmpl-124s', object: 'chat.completion.chunk', model: '假流式-pg-gemini-4-carbon', choices: [{ index: 0, delta: {}, finish_reason: null }] },
-                    { id: 'cmpl-124s', object: 'chat.completion.chunk', model: '假流式-pg-gemini-4-carbon', choices: [{ index: 0, delta: {}, finish_reason: null }] },
+                    { id: 'cmpl-124s', object: 'chat.completion.chunk', model: 'pseudo-stream-pg-gemini-4-carbon', choices: [{ index: 0, delta: {}, finish_reason: null }] },
+                    { id: 'cmpl-124s', object: 'chat.completion.chunk', model: 'pseudo-stream-pg-gemini-4-carbon', choices: [{ index: 0, delta: {}, finish_reason: null }] },
                     {
                         id: 'cmpl-124s',
                         object: 'chat.completion.chunk',
-                        model: '假流式-pg-gemini-4-carbon',
+                        model: 'pseudo-stream-pg-gemini-4-carbon',
                         choices: [{
                             index: 0,
                             delta: {
@@ -570,7 +628,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
                     {
                         id: 'cmpl-124s',
                         object: 'chat.completion.chunk',
-                        model: '假流式-pg-gemini-4-carbon',
+                        model: 'pseudo-stream-pg-gemini-4-carbon',
                         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
                         usage: { prompt_tokens: 200, completion_tokens: 55, total_tokens: 255 },
                     },
@@ -578,24 +636,26 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
                 return makeChunkedSseResponse(pseudoStreamChunks, true, 19, true);
             };
 
-            const cfg = normalizeBridgeConfig({ ...DEFAULT_BRIDGE_CONFIG, keyFilePath: keyFile });
-            const interceptor = createBridgeFetchInterceptor(mockPgUpstream, () => cfg, {
-                ledger,
+            const cfg = normalizeBridgeConfig({
+                ...DEFAULT_BRIDGE_CONFIG,
                 keyFilePath: keyFile,
+            });
+            const interceptor = createBridgeFetchInterceptor(mockRelayUpstream, () => cfg, {
+                statsStore,
             });
 
             const resp = await interceptor('https://pg-cloud.dsh.internal/v1/chat/completions', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
-                    model: '假流式-pg-gemini-4-carbon',
-                    stream: false, // Downstream caller asks for non-streaming JSON!
+                    model: 'pseudo-stream-pg-gemini-4-carbon',
+                    stream: false, // Caller asks for non-streaming JSON!
                     messages: [{ role: 'user', content: 'run long database form fill' }],
                 }),
             });
 
-            assert.equal(capturedUrl, 'https://pg-relay-node.example.com/v1/chat/completions');
-            assert.equal(capturedHeaders.get('authorization'), 'Bearer sk-pg-demoKeyForKeepaliveTest1234');
+            assert.equal(capturedUrl, 'https://relay-node.example.com/v1/chat/completions');
+            assert.equal(capturedHeaders.get('authorization'), 'Bearer sk-relay-demoKeyForKeepaliveTest1234');
             assert.equal(capturedHeaders.get('accept'), 'text/event-stream');
             assert.equal(capturedBody.stream, true, 'Upstream must be forced to stream: true');
             assert.deepEqual(capturedBody.stream_options, { include_usage: true });
@@ -612,20 +672,25 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
             );
             assert.equal(json.usage.total_tokens, 255);
 
-            const acct = ledger.getOrCreateEntry(readPgRelayCredentials(keyFile));
-            assert.equal(acct.c4Count, 1);
-            assert.equal(acct.totalTokens, 255, 'Cumulative per-chunk usage must overwrite, never double-count');
+            // External credential file must NEVER be modified by the plugin
+            assert.equal(readFileSync(keyFile, 'utf8'), initialFileText);
+            assert.equal(readPgRelayCredentials(keyFile).valid, true);
+
+            const snap = statsStore.getSnapshot();
+            assert.equal(snap.c4Count, 1);
+            assert.equal(snap.promptTokens, 200);
+            assert.equal(snap.completionTokens, 55);
+            assert.equal(snap.totalTokens, 255, 'Cumulative per-chunk usage must overwrite, never double-count');
         } finally {
             rmSync(tmpDir, { recursive: true, force: true });
         }
     });
 
-    it('8. unpacks PG whole-packet large JSON tool calls cleanly without double-counting cumulative chunk usage', () => {
+    it('8. unpacks whole-packet large JSON tool calls cleanly without double-counting cumulative chunk usage', () => {
         const proc = new OpenAIStreamBridgeProcessor(normalizeBridgeConfig(DEFAULT_BRIDGE_CONFIG));
         const bigBody = 'Paragraph-'.repeat(400) + 'End';
 
-        // Real PG frame sequence: one complete tool per chunk + cumulative usage on every chunk + finish_reason: "stop"
-        const pgWholeFrames = [
+        const wholeFrames = [
             {
                 id: 'cmpl-whole',
                 object: 'chat.completion.chunk',
@@ -686,7 +751,7 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
             },
         ];
 
-        const outChunks = pgWholeFrames.flatMap(f => proc.processChunk(f));
+        const outChunks = wholeFrames.flatMap(f => proc.processChunk(f));
         let fullText = '';
         const realCalls = [];
         let finish = null;
@@ -702,91 +767,97 @@ describe('dsh-tool-content-bridge v1.1.0 test suite', () => {
         assert.equal(realCalls[0].index, 0);
         assert.equal(realCalls[0].function.name, 'write_file');
         assert.equal(finish, 'tool_calls');
-        assert.equal(proc.getStats().latestUsage.total_tokens, 1130, 'Must retain final 1130 instead of summing intermediate chunks');
+        assert.equal(proc.getStats().latestUsage.total_tokens, 1130);
     });
 
-    it('9. tracks daily 4c:150 / 4a:150 / 20M-token quotas per SHA-256 key fingerprint, triggers exhaustion notices, and hot-switches keys without restart', async () => {
-        assert.equal(classifyPgModelBucket('pg-gemini-4-carbon'), 'c4');
-        assert.equal(classifyPgModelBucket('假流式-pg-gemini-4-carbon'), 'c4');
-        assert.equal(classifyPgModelBucket('抗截断-pg-gemini-4-argon'), 'a4');
-        assert.equal(classifyPgModelBucket('pg-gemini-3.8-flash'), 'other');
+    it('9. performs pure request/token counting with ZERO local blocking, alerts ONLY on genuine upstream 429/quota errors, and auto-clears on recovery', async () => {
+        assert.equal(classifyModelBucket('pg-gemini-4-carbon'), 'c4');
+        assert.equal(classifyModelBucket('pseudo-stream-pg-gemini-4-carbon'), 'c4');
+        assert.equal(classifyModelBucket('anti-trunc-pg-gemini-4-argon'), 'a4');
+        assert.equal(classifyModelBucket('pg-gemini-3.8-flash'), 'other');
 
-        const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-pg-quota-'));
+        const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-pure-stats-'));
         try {
-            const keyFile = join(tmpDir, 'pg-relay-key.txt');
-            const ledgerFile = join(tmpDir, 'quota-ledger.json');
-            await writePgRelayCredentials(keyFile, {
-                rawText: 'https://pg-relay-node.example.com\nsk-pg-accountOneAlphaKey111111',
-            });
-            const ledger = new PgQuotaLedger(ledgerFile);
+            const statsFile = join(tmpDir, 'usage-stats.json');
+            const statsStore = new UsageStatsStore(statsFile);
+
+            // Seed high historical counts (e.g. 500 4c calls & 50M tokens) — must NEVER locally block!
+            statsStore.data.c4Count = 500;
+            statsStore.data.a4Count = 300;
+            statsStore.data.totalRequests = 800;
+            statsStore.data.totalTokens = 50_000_000;
+            await statsStore.save();
+
+            let nextUpstreamMode = 'ok';
             let upstreamCalls = 0;
 
             const mockUpstream = async () => {
                 upstreamCalls++;
+                if (nextUpstreamMode === '429') {
+                    return new Response(JSON.stringify({
+                        error: { code: 'rate_limit_exceeded', message: 'Daily quota exceeded for current key' },
+                    }), {
+                        status: 429,
+                        headers: { 'content-type': 'application/json; charset=utf-8' },
+                    });
+                }
                 return makeChunkedSseResponse([
                     {
-                        id: 'cmpl-q',
+                        id: 'cmpl-ok',
                         object: 'chat.completion.chunk',
-                        choices: [{ index: 0, delta: { role: 'assistant', content: 'Fresh account reply' }, finish_reason: null }],
+                        choices: [{ index: 0, delta: { role: 'assistant', content: 'Unblocked response' }, finish_reason: null }],
                     },
                     {
-                        id: 'cmpl-q',
+                        id: 'cmpl-ok',
                         object: 'chat.completion.chunk',
                         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-                        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+                        usage: { prompt_tokens: 30, completion_tokens: 20, total_tokens: 50 },
                     },
                 ], true);
             };
 
-            const cfg = normalizeBridgeConfig({ ...DEFAULT_BRIDGE_CONFIG, keyFilePath: keyFile });
-            const interceptor = createBridgeFetchInterceptor(mockUpstream, () => cfg, {
-                ledger,
-                keyFilePath: keyFile,
+            const cfg = makeConfigWithEnabledPort('18802');
+            const interceptor = createBridgeFetchInterceptor(mockUpstream, () => cfg, { statsStore });
+
+            // 1. Even with 500 calls & 50M tokens, request goes straight through to upstream!
+            const passResp = await interceptor('http://127.0.0.1:18802/v1/chat/completions', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: 'pg-gemini-4-carbon', stream: false, messages: [{ role: 'user', content: 'ping' }] }),
             });
+            assert.equal(upstreamCalls, 1);
+            const passJson = await passResp.json();
+            assert.equal(passJson.choices[0].message.content, 'Unblocked response');
+            assert.equal(statsStore.getSnapshot().c4Count, 501);
+            assert.equal(statsStore.getSnapshot().totalTokens, 50_000_050);
 
-            // Reach 150 on 4c -> account exhausted even though 4a is 0
-            const acct1 = readPgRelayCredentials(keyFile);
-            await ledger.adjustEntry(acct1, { c4Count: 150, a4Count: 0, totalTokens: 500_000 });
-
-            const blocked1 = await interceptor('https://pg-cloud.dsh.internal/v1/chat/completions', {
+            // 2. When upstream genuinely returns HTTP 429, record alert & synthesize friendly key-rotation notice
+            nextUpstreamMode = '429';
+            const errResp = await interceptor('http://127.0.0.1:18802/v1/chat/completions', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ model: 'pg-gemini-4-argon', stream: true, messages: [{ role: 'user', content: 'ping' }] }),
             });
-            assert.equal(blocked1.headers.get('x-dsh-pg-quota-exhausted'), '1');
-            const notice1 = await consumeOpenAISse(blocked1);
-            assert.equal(upstreamCalls, 0, 'Exhausted account must be short-circuited before upstream');
-            assert.ok(notice1.content.includes('150 / 150'));
+            assert.equal(upstreamCalls, 2);
+            assert.equal(errResp.headers.get('x-dsh-upstream-quota-alert'), '1');
+            const errSse = await consumeOpenAISse(errResp);
+            assert.ok(errSse.content.includes('429') && errSse.content.includes('Daily quota exceeded'));
+            assert.equal(statsStore.getSnapshot().upstreamQuotaAlert?.active, true);
 
-            // Reach 20,000,000 tokens -> exhausted as well
-            await ledger.adjustEntry(acct1, { c4Count: 10, a4Count: 10, totalTokens: 20_000_000 });
-            const blocked2 = await interceptor('https://pg-cloud.dsh.internal/v1/chat/completions', {
+            // 3. Once user rotates key externally and next request succeeds, alert auto-clears & resetCounters works!
+            nextUpstreamMode = 'ok';
+            const recovResp = await interceptor('http://127.0.0.1:18802/v1/chat/completions', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ model: 'pg-gemini-4-argon', stream: false, messages: [{ role: 'user', content: 'ping' }] }),
             });
-            const notice2 = await blocked2.json();
-            assert.equal(upstreamCalls, 0);
-            assert.ok(notice2.choices[0].message.content.includes('20.00M'));
+            await recovResp.json();
+            assert.equal(statsStore.getSnapshot().upstreamQuotaAlert, null);
 
-            // Hot-switch key file to Account Two without recreating interceptor -> immediately switches ledger & succeeds!
-            await writePgRelayCredentials(keyFile, {
-                rawText: 'https://pg-relay-node.example.com\nsk-pg-accountTwoBetaKey222222',
-            });
-            const acct2 = readPgRelayCredentials(keyFile);
-            assert.notEqual(acct2.keyFingerprint, acct1.keyFingerprint);
-
-            const okResp = await interceptor('https://pg-cloud.dsh.internal/v1/chat/completions', {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ model: 'pg-gemini-4-argon', stream: false, messages: [{ role: 'user', content: 'ping' }] }),
-            });
-            assert.equal(upstreamCalls, 1);
-            const okJson = await okResp.json();
-            assert.equal(okJson.choices[0].message.content, 'Fresh account reply');
-            assert.equal(ledger.getOrCreateEntry(acct2).a4Count, 1);
-            assert.equal(ledger.getOrCreateEntry(acct2).totalTokens, 30);
-            assert.equal(ledger.getOrCreateEntry(acct1).totalTokens, 20_000_000);
+            const resetSnap = await statsStore.resetCounters();
+            assert.equal(resetSnap.c4Count, 0);
+            assert.equal(resetSnap.a4Count, 0);
+            assert.equal(resetSnap.totalTokens, 0);
         } finally {
             rmSync(tmpDir, { recursive: true, force: true });
         }

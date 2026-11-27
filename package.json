@@ -1,21 +1,22 @@
 {
   "name": "dsh-tool-content-bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
-  "description": "PG-isolated selective tool-call to content streaming bridge, anti-124s SSE keepalive upgrader, and daily quota ledger for DeepSeek Harness (DSH): 0% touch on non-PG channels, forces upstream stream:true to defeat 124s gateway timeouts, unpacks whitelisted tools while preserving real workbench tools, and supports zero-restart hot key rotation.",
+  "description": "Custom-route selective tool-call streaming bridge, anti-124s SSE keepalive upgrader, and pure request/token telemetry for DeepSeek Harness (DSH): global switch + per-route rules (0% touch on unmatched channels), forces upstream stream:true to defeat 124s gateway timeouts, selectively unpacks whitelisted tools while preserving real workbench tools, with trilingual EN/ZH/JA Web UI.",
   "keywords": [
     "deepseek-harness",
     "dsh",
     "plugin",
     "tool-bridge",
-    "pg-relay",
+    "custom-routing",
     "sse-keepalive",
     "anti-124s-timeout",
-    "quota-ledger",
+    "token-telemetry",
     "openai",
-    "gemini"
+    "gemini",
+    "i18n"
   ],
-  "author": "ZiyuanLingo Studio <founder@ziyuanlingo.com>",
+  "author": "Nagamori Madokawa <founder@ziyuanlingo.com>",
   "license": "MIT",
   "homepage": "https://github.com/ziyuanlingo/dsh-tool-content-bridge#readme",
   "repository": {
@@ -44,6 +45,8 @@
     "cordis.patch.yml",
     "web",
     "README.md",
+    "README.zh-CN.md",
+    "README.ja.md",
     "LICENSE"
   ],
   "scripts": {

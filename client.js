@@ -5,6 +5,35 @@ window.__ModuleLoader__.load({
         const LOCK_STYLE_ATTR = 'data-tool-content-bridge-resize-lock';
         const LOCK_STATE_KEY = '__dshToolContentBridgeResizeLock';
         const PANEL_ID = 'dsh-tool-content-bridge';
+        const LANG_STORAGE_KEY = 'dsh_i18n_lang';
+
+        const LABELS = {
+            en: {
+                tab: '🛡️ Tool Bridge',
+                sidebar: 'Tool Bridge & Stats',
+                iframeTitle: 'Custom-Route Tool Bridge & Telemetry Workbench',
+            },
+            'zh-CN': {
+                tab: '🛡️ 工具桥接台',
+                sidebar: '工具桥接与统计',
+                iframeTitle: '自定义路由工具桥接与用量统计工作台',
+            },
+            ja: {
+                tab: '🛡️ ツールブリッジ',
+                sidebar: 'ツールブリッジ・統計',
+                iframeTitle: 'カスタムルート・ツールブリッジ＆統計ワークベンチ',
+            },
+        };
+
+        function resolveInitialLang() {
+            try {
+                const saved = window.localStorage?.getItem(LANG_STORAGE_KEY);
+                if (saved && Object.prototype.hasOwnProperty.call(LABELS, saved)) {
+                    return saved;
+                }
+            } catch { /* ignore storage access errors */ }
+            return 'en';
+        }
 
         const FRAME_STYLE = {
             width: '100%',
@@ -78,12 +107,27 @@ window.__ModuleLoader__.load({
 
         function BridgeEmbed({ sessionId = '', viewKind = 'main' }) {
             useDshResizeLock();
+            const [lang, setLang] = React.useState(resolveInitialLang);
+
+            React.useEffect(() => {
+                const onMsg = (ev) => {
+                    if (ev.origin !== window.location.origin) return;
+                    const nextLang = ev.data?.type === 'dsh-i18n-lang' ? ev.data.lang : null;
+                    if (nextLang && Object.prototype.hasOwnProperty.call(LABELS, nextLang)) {
+                        setLang(nextLang);
+                    }
+                };
+                window.addEventListener('message', onMsg);
+                return () => window.removeEventListener('message', onMsg);
+            }, []);
+
             const src = buildSrc(sessionId, viewKind);
+            const dict = LABELS[lang] || LABELS.en;
             return React.createElement(
                 'div',
                 { style: FRAME_STYLE, 'data-tool-content-bridge-frame-host': '' },
                 React.createElement('iframe', {
-                    title: 'PG 专属工具桥接与配额管家工作台',
+                    title: dict.iframeTitle,
                     src,
                     style: IFRAME_STYLE,
                 })
@@ -125,11 +169,13 @@ window.__ModuleLoader__.load({
         return {
             inject: ['slots', 'conversation'],
             apply(ctx) {
+                const initialDict = LABELS[resolveInitialLang()] || LABELS.en;
+
                 ctx.slots.inject('conversation.view', () => ctx.slots.register({
                     name: 'conversation.view',
                     id: PANEL_ID,
                     order: 29,
-                    label: '🛡️ PG桥接台',
+                    label: initialDict.tab,
                 }, ConversationTabView));
 
                 ctx.slots.inject('main', () => ctx.slots.register({
@@ -141,7 +187,7 @@ window.__ModuleLoader__.load({
                     name: 'sidebar.panellist',
                     id: PANEL_ID,
                     order: 33,
-                    label: 'PG桥接与配额台',
+                    label: initialDict.sidebar,
                 }, BridgeIcon));
             },
         };
