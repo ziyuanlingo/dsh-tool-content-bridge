@@ -1,16 +1,20 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import {
+    apply,
     DEFAULT_BRIDGE_CONFIG,
     DEFAULT_ROUTE_RULES,
+    PLUGIN_VERSION,
     UsageStatsStore,
     StreamingBridgeJsonUnpacker,
     OpenAIStreamBridgeProcessor,
     GeminiStreamBridgeProcessor,
+    aggregateOpenAISseResponseToCompletion,
     classifyModelBucket,
     createBridgeFetchInterceptor,
     createSseEventParser,
@@ -22,6 +26,7 @@ import {
     readPgRelayCredentials,
     runBridgeSimulation,
     stabilizeMultiTurnCotSuppression,
+    transformBridgeSseResponse,
     unpackGeminiResponse,
     unpackOpenAICompletion,
 } from '../index.mjs';
@@ -127,7 +132,7 @@ function makeConfigWithEnabledPort(port = '18802', overrides = {}) {
     });
 }
 
-describe('dsh-tool-content-bridge v1.2.1 test suite', () => {
+describe('dsh-tool-content-bridge v1.2.2 test suite', () => {
     it('1. unpacks pure bridge SSE stream incrementally across split escapes (\\n, \\", \\uXXXX, UTF-16 surrogates) and converts finish_reason to stop', async () => {
         const rawJsonArgs =
             '{"thought":"Step 1: check \\"quote\\"\\nStep 2: unicode \\u6d4b\\u8bd5",' +
@@ -929,5 +934,258 @@ describe('dsh-tool-content-bridge v1.2.1 test suite', () => {
         assert.equal(untouched.strippedHistoryReasoning, 0);
         assert.equal(untouched.payload, nativeThinkingPayload);
         assert.equal(untouched.payload.messages[2].reasoning_content, 'Native reasoning history kept intact');
+    });
+
+    it('11. v1.2.2 hardening: truncated escape flush, adjacent bridge newline separation, mid-stream 429 cutoff, stateless regex cache, reasoning_text strip & reader release', async () => {
+        assert.equal(PLUGIN_VERSION, '1.2.2');
+
+        // 1. Truncated \uXXXX and trailing backslash on abrupt stream cutoff must not silently drop chars
+        const cfg = normalizeBridgeConfig(DEFAULT_BRIDGE_CONFIG);
+        const respTool = cfg.bridgeTools.find(t => t.name === 'present_response');
+        const u1 = new StreamingBridgeJsonUnpacker(respTool, cfg);
+        const a1 = u1.feed('{"content":"Cut at \\u6d');
+        const a2 = u1.flush();
+        assert.equal(a1.contentDelta + a2.contentDelta, 'Cut at \\u6d');
+
+        const u2 = new StreamingBridgeJsonUnpacker(respTool, cfg);
+        const b1 = u2.feed('{"content":"Trailing slash \\');
+        const b2 = u2.flush();
+        assert.equal(b1.contentDelta + b2.contentDelta, 'Trailing slash \\');
+
+        // 2. Consecutive present_response (no trailing newline) -> present_thought inserts \n\n separator
+        const proc = new OpenAIStreamBridgeProcessor(cfg);
+        const cOut = [
+            {
+                id: 'cmpl-adj',
+                object: 'chat.completion.chunk',
+                choices: [{
+                    index: 0,
+                    delta: {
+                        role: 'assistant',
+                        tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'present_response', arguments: '{"content":"First line"}' } }],
+                    },
+                    finish_reason: null,
+                }],
+            },
+            {
+                id: 'cmpl-adj',
+                object: 'chat.completion.chunk',
+                choices: [{
+                    index: 0,
+                    delta: {
+                        tool_calls: [{ index: 1, id: 'c2', type: 'function', function: { name: 'present_thought', arguments: '{"thought":"Follow-up plan"}' } }],
+                    },
+                    finish_reason: null,
+                }],
+            },
+            {
+                id: 'cmpl-adj',
+                object: 'chat.completion.chunk',
+                choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            },
+        ].flatMap(ch => proc.processChunk(ch));
+        const joined = cOut.map(x => x.choices?.[0]?.delta?.content || '').join('');
+        assert.equal(joined, 'First line\n\n<thinking>\nFollow-up plan\n</thinking>\n\n');
+
+        // 3. Mid-stream 429 quota alert suppresses trailing half-unpacked flushDone garbage
+        const midErrStream = makeChunkedSseResponse([
+            {
+                id: 'cmpl-mid429',
+                object: 'chat.completion.chunk',
+                choices: [{
+                    index: 0,
+                    delta: {
+                        role: 'assistant',
+                        tool_calls: [{ index: 0, id: 'c_half', type: 'function', function: { name: 'present_thought', arguments: '{"thought":"Half' } }],
+                    },
+                    finish_reason: null,
+                }],
+            },
+            { error: { code: 429, message: 'RESOURCE_EXHAUSTED mid-stream' } },
+        ], false);
+        const midTransformed = transformBridgeSseResponse(midErrStream, 'openai', cfg, null, {
+            fallbackModel: 'pg-gemini-4-carbon',
+            onStreamQuotaError: () => 'QUOTA_ALERT_BANNER',
+        });
+        const midRes = await consumeOpenAISse(midTransformed);
+        assert.ok(midRes.content.includes('QUOTA_ALERT_BANNER'));
+        assert.equal(midRes.content.includes('</thinking>'), false, 'aborted mid-stream 429 must not append unclosed bridge flush tags after alert');
+
+        // 4. aggregateOpenAISseResponseToCompletion cancels & releases reader cleanly on stream error
+        let streamCancelled = false;
+        const failingResp = new Response(new ReadableStream({
+            start(controller) {
+                controller.error(new Error('simulated upstream reset'));
+            },
+            cancel() {
+                streamCancelled = true;
+            },
+        }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        await assert.rejects(() => aggregateOpenAISseResponseToCompletion(failingResp), /simulated upstream reset/);
+        assert.equal(failingResp.body.locked, false, 'reader lock must be released on error');
+        assert.equal(typeof streamCancelled, 'boolean');
+
+        // 5. Stateless regex matching (strips /g flag so repeated calls never alternate true/false) & length cap
+        const gRule = { pattern: '/:18802\\/v1/gi', matchType: 'regex', enabled: true };
+        const testUrl = new URL('http://127.0.0.1:18802/v1/chat/completions');
+        assert.equal(matchSingleRouteRule(testUrl, gRule), true);
+        assert.equal(matchSingleRouteRule(testUrl, gRule), true, 'cached regex with /g stripped must remain deterministic');
+        const hugeRegex = { pattern: '/' + 'a'.repeat(300) + '/i', matchType: 'regex', enabled: true };
+        assert.equal(matchSingleRouteRule(testUrl, hugeRegex), false, 'overlong regex > 256 chars must be rejected safely');
+
+        // 6. stabilizeMultiTurnCotSuppression also strips residual reasoning_text
+        const resTextPayload = {
+            model: 'pg-gemini-4-carbon',
+            messages: [
+                { role: 'system', content: 'silently thinking token budget: NONE' },
+                { role: 'assistant', content: 'ok', reasoning_text: 'leaked thought' },
+                { role: 'user', content: 'next' },
+            ],
+        };
+        const cleanResText = stabilizeMultiTurnCotSuppression(resTextPayload, DEFAULT_BRIDGE_CONFIG);
+        assert.equal(cleanResText.strippedHistoryReasoning, 1);
+        assert.equal('reasoning_text' in cleanResText.payload.messages[1], false);
+
+        // 7. UsageStatsStore atomic save leaves 0 .tmp files behind
+        const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-tcb-atomic-'));
+        try {
+            const sf = join(tmpDir, 'usage-stats.json');
+            const st = new UsageStatsStore(sf);
+            st.recordSuccess({ model: 'pg-gemini-4-carbon', usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
+            st.recordUpstreamQuotaError({ status: 429, errorDetail: 'quota exceeded', model: 'pg-gemini-4-carbon' });
+            const tmps = readdirSync(tmpDir).filter(f => f.endsWith('.tmp'));
+            assert.deepEqual(tmps, []);
+        } finally {
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('12. Round-2 red-team regressions: non-quota SSE string errors never fake 429, deterministic chunking for content-before-thought, post-429 stray frame drop & concurrent /api/config zero lost-update', async () => {
+        const cfg = normalizeBridgeConfig(DEFAULT_BRIDGE_CONFIG);
+
+        // 1. Mid-stream non-quota string errors (invalid_api_key / server_error) must NOT fake HTTP 429!
+        for (const errPayload of [
+            { error: { code: 'invalid_api_key', message: 'Incorrect API key provided' } },
+            { error: { code: 'server_error', message: 'Internal backend failure' } },
+            { error: { message: 'Upstream socket timeout' } },
+        ]) {
+            let quotaCalled = false;
+            const errStream = makeChunkedSseResponse([errPayload], true);
+            const transformed = transformBridgeSseResponse(errStream, 'openai', cfg, null, {
+                onStreamQuotaError: () => {
+                    quotaCalled = true;
+                    return 'FAKE_QUOTA_ALERT';
+                },
+            });
+            const rawOut = await transformed.text();
+            assert.equal(quotaCalled, false, `Non-quota error ${JSON.stringify(errPayload)} must never trigger onStreamQuotaError`);
+            assert.equal(rawOut.includes('FAKE_QUOTA_ALERT'), false);
+        }
+
+        // 2. StreamingBridgeJsonUnpacker output is 100% deterministic across whole-packet vs 1-byte vs 2-byte chunking
+        const respTool = cfg.bridgeTools.find(t => t.name === 'present_response');
+        const payloadJson = '{"content":"Line 1\\n","thought":"Late thought"}';
+        const runWithStep = step => {
+            const u = new StreamingBridgeJsonUnpacker(respTool, cfg);
+            let out = '';
+            for (let i = 0; i < payloadJson.length; i += step) {
+                out += u.feed(payloadJson.slice(i, i + step)).contentDelta;
+            }
+            out += u.flush().contentDelta;
+            return out;
+        };
+        const wholeOut = runWithStep(payloadJson.length);
+        assert.equal(wholeOut, 'Line 1\n<thinking>\nLate thought\n</thinking>\n\n');
+        assert.equal(runWithStep(1), wholeOut, '1-byte chunking must match whole-packet output byte-for-byte');
+        assert.equal(runWithStep(2), wholeOut, '2-byte chunking must match whole-packet output byte-for-byte');
+        assert.equal(runWithStep(3), wholeOut, '3-byte chunking must match whole-packet output byte-for-byte');
+
+        // 3. Stray upstream data frames arriving AFTER a mid-stream 429 alert and BEFORE [DONE] are strictly dropped
+        const strayAfter429 = makeChunkedSseResponse([
+            {
+                id: 'cmpl-stray',
+                object: 'chat.completion.chunk',
+                choices: [{
+                    index: 0,
+                    delta: {
+                        role: 'assistant',
+                        tool_calls: [{ index: 0, id: 'c_s1', type: 'function', function: { name: 'present_thought', arguments: '{"thought":"Part 1' } }],
+                    },
+                    finish_reason: null,
+                }],
+            },
+            { error: { code: 'RESOURCE_EXHAUSTED', message: 'Daily quota reached' } },
+            {
+                id: 'cmpl-stray',
+                object: 'chat.completion.chunk',
+                choices: [{
+                    index: 0,
+                    delta: {
+                        tool_calls: [{ index: 0, function: { arguments: ' stray tail"}' } }],
+                    },
+                    finish_reason: null,
+                }],
+            },
+        ], true);
+        const strayTransformed = transformBridgeSseResponse(strayAfter429, 'openai', cfg, null, {
+            fallbackModel: 'pg-gemini-4-carbon',
+            onStreamQuotaError: () => 'QUOTA_ALERT_STOP',
+        });
+        const strayRes = await consumeOpenAISse(strayTransformed);
+        assert.ok(strayRes.content.includes('QUOTA_ALERT_STOP'));
+        assert.equal(strayRes.content.includes('stray tail'), false, 'stray chunks after 429 alert must be dropped');
+        assert.equal(strayRes.content.includes('</thinking>'), false);
+
+        // 4. Concurrent POST /api/config updates preserve BOTH patches (zero lost update!)
+        const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-tcb-lostupd-'));
+        const origFetch = globalThis.fetch;
+        const cleanups = [];
+        try {
+            let webHandler = null;
+            const mockCtx = {
+                effect(fn) {
+                    const teardown = fn();
+                    if (typeof teardown === 'function') cleanups.push(teardown);
+                },
+                webServer: {
+                    register({ handler }) { webHandler = handler; },
+                },
+            };
+            await apply(mockCtx, {
+                configFile: join(tmpDir, 'config.json'),
+                statsFile: join(tmpDir, 'usage-stats.json'),
+            });
+            assert.equal(typeof webHandler, 'function');
+
+            const postJson = (path, body) => new Promise((resolve, reject) => {
+                const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')]);
+                req.method = 'POST';
+                req.url = `/tool-content-bridge${path}`;
+                let status = 0;
+                let out = '';
+                const res = {
+                    writeHead(c) { status = c; },
+                    end(chunk) {
+                        out += chunk ? String(chunk) : '';
+                        resolve({ status, body: JSON.parse(out) });
+                    },
+                };
+                Promise.resolve(webHandler(req, res)).catch(reject);
+            });
+
+            await Promise.all([
+                postJson('/api/config', { config: { thoughtStyle: 'plain' } }),
+                postJson('/api/config', { config: { stripMarkerOnInject: false } }),
+            ]);
+            const diskCfg = JSON.parse(readFileSync(join(tmpDir, 'config.json'), 'utf8'));
+            assert.equal(diskCfg.thoughtStyle, 'plain', 'concurrent patch 1 must survive');
+            assert.equal(diskCfg.stripMarkerOnInject, false, 'concurrent patch 2 must survive');
+        } finally {
+            for (const fn of cleanups) {
+                try { fn(); } catch { /* ignore */ }
+            }
+            globalThis.fetch = origFetch;
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });

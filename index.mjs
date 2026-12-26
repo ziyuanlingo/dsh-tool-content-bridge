@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -62,7 +62,7 @@ import {
 export const name = 'tool-content-bridge';
 export const inject = ['webServer'];
 
-export const PLUGIN_VERSION = '1.2.1';
+export const PLUGIN_VERSION = '1.2.2';
 export const BASE_PATH = '/tool-content-bridge';
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const FETCH_BRIDGE_SYM = Symbol.for('dsh-tool-content-bridge.fetch-wrapper');
@@ -1090,6 +1090,25 @@ function isObjectLike(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+class HttpError extends Error {
+    constructor(statusCode, message) {
+        super(message);
+        this.statusCode = statusCode;
+    }
+}
+
+async function atomicWriteUtf8(filePath, content) {
+    await mkdir(dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${randomUUID()}.tmp`;
+    try {
+        await writeFile(tmp, content, 'utf8');
+        await rename(tmp, filePath);
+    } catch (err) {
+        await rm(tmp, { force: true }).catch(() => {});
+        throw err;
+    }
+}
+
 function respondJson(res, status, payload) {
     res.writeHead(status, {
         'content-type': 'application/json; charset=utf-8',
@@ -1105,12 +1124,22 @@ async function readJsonReq(req, maxBytes = 2 * 1024 * 1024) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.length;
         if (total > maxBytes) {
-            throw new Error('Request payload exceeds 2MB limit');
+            throw new HttpError(413, 'Request payload exceeds 2MB limit');
         }
         chunks.push(buf);
     }
     const raw = Buffer.concat(chunks).toString('utf8').trim();
-    return raw ? JSON.parse(raw) : {};
+    if (!raw) return {};
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        throw new HttpError(400, 'Invalid JSON request body');
+    }
+    if (!isObjectLike(parsed)) {
+        throw new HttpError(400, 'JSON request body must be an object');
+    }
+    return parsed;
 }
 
 function resolveDefaultConfigFile(pluginConfig = {}) {
@@ -1176,25 +1205,32 @@ export async function apply(ctx, pluginConfig = {}) {
                 ...(rawLoaded?.keyFilePath ? {} : (defaultKeyFileFromHost ? { keyFilePath: defaultKeyFileFromHost } : {})),
             });
             if (wasLegacy) {
-                await writeFile(configFile, JSON.stringify(currentConfig, null, 2) + '\n', 'utf8');
+                await atomicWriteUtf8(configFile, JSON.stringify(currentConfig, null, 2) + '\n');
             }
         } catch { /* keep normalized defaults */ }
     } else {
         try {
-            await writeFile(configFile, JSON.stringify(currentConfig, null, 2) + '\n', 'utf8');
+            await atomicWriteUtf8(configFile, JSON.stringify(currentConfig, null, 2) + '\n');
         } catch { /* best-effort initial materialization */ }
     }
 
     const statsStore = new UsageStatsStore(statsFile);
+    let persistQueue = Promise.resolve();
 
-    async function persistConfig(nextRaw) {
-        const normalized = normalizeBridgeConfig(nextRaw);
-        await mkdir(dirname(configFile), { recursive: true });
-        const tmp = `${configFile}.${randomUUID()}.tmp`;
-        await writeFile(tmp, JSON.stringify(normalized, null, 2) + '\n', 'utf8');
-        await rename(tmp, configFile);
-        currentConfig = normalized;
-        return currentConfig;
+    async function persistConfig(nextOrPatch, { replace = false } = {}) {
+        const run = persistQueue.catch(() => {}).then(async () => {
+            const normalized = replace
+                ? normalizeBridgeConfig(nextOrPatch)
+                : normalizeBridgeConfig({
+                    ...currentConfig,
+                    ...(isObjectLike(nextOrPatch) ? nextOrPatch : {}),
+                });
+            await atomicWriteUtf8(configFile, JSON.stringify(normalized, null, 2) + '\n');
+            currentConfig = normalized;
+            return currentConfig;
+        });
+        persistQueue = run;
+        return run;
     }
 
     const bridgeStats = {
@@ -1306,10 +1342,8 @@ export async function apply(ctx, pluginConfig = {}) {
 
             if (req.method === 'POST' && subPath === '/api/config') {
                 const body = await readJsonReq(req);
-                await persistConfig({
-                    ...currentConfig,
-                    ...(body?.config ?? body ?? {}),
-                });
+                const patch = isObjectLike(body.config) ? body.config : body;
+                await persistConfig(patch, { replace: false });
                 return respondJson(res, 200, buildStateSnapshot());
             }
 
@@ -1320,7 +1354,7 @@ export async function apply(ctx, pluginConfig = {}) {
                 await persistConfig({
                     ...DEFAULT_BRIDGE_CONFIG,
                     routeRules: preservedRules,
-                });
+                }, { replace: true });
                 return respondJson(res, 200, buildStateSnapshot());
             }
 
@@ -1356,7 +1390,8 @@ export async function apply(ctx, pluginConfig = {}) {
 
             return respondJson(res, 404, { error: `Unknown route: ${subPath}` });
         } catch (err) {
-            return respondJson(res, 500, {
+            const status = err instanceof HttpError && Number.isInteger(err.statusCode) ? err.statusCode : 500;
+            return respondJson(res, status, {
                 error: err instanceof Error ? err.message : String(err),
             });
         }
